@@ -3,24 +3,58 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <numeric>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 namespace rookery {
 
 struct SamplingParams {
-    float    temperature = 0.6f;
-    float    top_p       = 0.95f;
-    int      top_k       = 20;
-    uint64_t seed        = 42;
+    float    temperature        = 0.6f;
+    float    top_p              = 0.95f;
+    int      top_k              = 20;
+    uint64_t seed               = 42;
+    float    presence_penalty   = 0.0f;
+    float    frequency_penalty  = 0.0f;
+    float    repetition_penalty = 1.0f;
+    int      penalty_last_n     = 256; // <= 0 means full generated history
 };
 
 class Sampler {
 public:
     explicit Sampler(const SamplingParams & p) : params_(p), rng_(p.seed) {}
 
-    bool is_greedy() const { return params_.temperature <= 0.0f || params_.top_k == 1; }
+    bool has_penalties() const {
+        return params_.presence_penalty != 0.0f ||
+               params_.frequency_penalty != 0.0f ||
+               params_.repetition_penalty != 1.0f;
+    }
+
+    bool is_greedy() const {
+        return !has_penalties() && (params_.temperature <= 0.0f || params_.top_k == 1);
+    }
+
+    void reset_history() {
+        history_.clear();
+        counts_.clear();
+    }
+
+    void observe_token(int32_t tok) {
+        if (!has_penalties()) return;
+        history_.push_back(tok);
+        counts_[tok] += 1;
+        if (params_.penalty_last_n > 0 && static_cast<int>(history_.size()) > params_.penalty_last_n) {
+            const int32_t old_tok = history_.front();
+            history_.pop_front();
+            auto it = counts_.find(old_tok);
+            if (it != counts_.end()) {
+                if (--it->second <= 0) counts_.erase(it);
+            }
+        }
+    }
 
     struct SparseDist {
         std::vector<int32_t> ids;
@@ -32,9 +66,30 @@ public:
     };
 
     SparseDist filtered_distribution(const float * logits, int V) const {
+        const float * src = logits;
+        if (has_penalties() && !counts_.empty()) {
+            work_logits_.resize(static_cast<size_t>(V));
+            std::memcpy(work_logits_.data(), logits, static_cast<size_t>(V) * sizeof(float));
+            const float rep = params_.repetition_penalty;
+            const float fp  = params_.frequency_penalty;
+            const float pp  = params_.presence_penalty;
+            for (const auto & kv : counts_) {
+                const int32_t tid = kv.first;
+                if (tid < 0 || tid >= V) continue;
+                float l = work_logits_[tid];
+                if (rep != 1.0f) {
+                    l = (l > 0.0f) ? (l / rep) : (l * rep);
+                }
+                if (fp != 0.0f) l -= fp * static_cast<float>(kv.second);
+                if (pp != 0.0f) l -= pp;
+                work_logits_[tid] = l;
+            }
+            src = work_logits_.data();
+        }
+
         SparseDist sd;
-        if (is_greedy()) {
-            int32_t best = static_cast<int32_t>(std::max_element(logits, logits + V) - logits);
+        if (params_.temperature <= 0.0f || params_.top_k == 1) {
+            int32_t best = static_cast<int32_t>(std::max_element(src, src + V) - src);
             sd.ids   = {best};
             sd.probs = {1.0f};
             return sd;
@@ -46,7 +101,7 @@ public:
         float min_v = -1e30f;
         int   min_i = 0;
         for (int i = 0; i < V; ++i) {
-            const float v = logits[i];
+            const float v = src[i];
             if (static_cast<int>(top.size()) < K) {
                 top.emplace_back(v, i);
                 if (static_cast<int>(top.size()) == K) {
@@ -146,8 +201,11 @@ public:
     }
 
 private:
-    SamplingParams params_;
-    std::mt19937_64 rng_;
+    SamplingParams                       params_;
+    std::mt19937_64                      rng_;
+    std::deque<int32_t>                  history_;
+    std::unordered_map<int32_t, int>     counts_;
+    mutable std::vector<float>           work_logits_;
 };
 
 } // namespace rookery

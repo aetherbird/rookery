@@ -208,6 +208,61 @@ DeviceTensor WeightPool::upload(const ShardedGguf & gguf,
     return upload_raw(*loc.info, loc.data(), dev, convert_bf16_to_f16);
 }
 
+DeviceTensor WeightPool::upload_expert_slice(const GgufFile & gguf,
+                                             const std::string & name,
+                                             int dev,
+                                             int e_start,
+                                             int e_end,
+                                             bool convert_bf16_to_f16,
+                                             bool required) {
+    const GgufTensorInfo * info = gguf.find_tensor(name);
+    if (!info) {
+        if (required) {
+            throw std::runtime_error("Required tensor missing from GGUF: " + name);
+        }
+        return {};
+    }
+    const int n_exp = static_cast<int>(info->ne[2]);
+    if (e_start < 0 || e_end <= e_start || e_end > n_exp || n_exp <= 0 || (info->nbytes % static_cast<size_t>(n_exp)) != 0) {
+        throw std::runtime_error("upload_expert_slice invalid range [" + std::to_string(e_start) + "," +
+                                 std::to_string(e_end) + ") for " + name + " (ne2=" + std::to_string(n_exp) + ")");
+    }
+    const size_t bytes_per_exp = info->nbytes / static_cast<size_t>(n_exp);
+    GgufTensorInfo sub = *info;
+    sub.ne[2]  = static_cast<uint64_t>(e_end - e_start);
+    sub.nbytes = bytes_per_exp * static_cast<size_t>(e_end - e_start);
+    const auto * src = static_cast<const uint8_t *>(gguf.tensor_data(*info)) + static_cast<size_t>(e_start) * bytes_per_exp;
+    return upload_raw(sub, src, dev, convert_bf16_to_f16);
+}
+
+DeviceTensor WeightPool::upload_expert_slice(const ShardedGguf & gguf,
+                                             const std::string & name,
+                                             int dev,
+                                             int e_start,
+                                             int e_end,
+                                             bool convert_bf16_to_f16,
+                                             bool required) {
+    auto loc = gguf.find_tensor(name);
+    if (!loc.info) {
+        if (required) {
+            throw std::runtime_error("Required tensor missing from sharded GGUF: " + name);
+        }
+        return {};
+    }
+    const GgufTensorInfo * info = loc.info;
+    const int n_exp = static_cast<int>(info->ne[2]);
+    if (e_start < 0 || e_end <= e_start || e_end > n_exp || n_exp <= 0 || (info->nbytes % static_cast<size_t>(n_exp)) != 0) {
+        throw std::runtime_error("upload_expert_slice invalid range [" + std::to_string(e_start) + "," +
+                                 std::to_string(e_end) + ") for " + name + " (ne2=" + std::to_string(n_exp) + ")");
+    }
+    const size_t bytes_per_exp = info->nbytes / static_cast<size_t>(n_exp);
+    GgufTensorInfo sub = *info;
+    sub.ne[2]  = static_cast<uint64_t>(e_end - e_start);
+    sub.nbytes = bytes_per_exp * static_cast<size_t>(e_end - e_start);
+    const auto * src = static_cast<const uint8_t *>(loc.data()) + static_cast<size_t>(e_start) * bytes_per_exp;
+    return upload_raw(sub, src, dev, convert_bf16_to_f16);
+}
+
 DeviceTensor WeightPool::upload_raw(const GgufTensorInfo & info_ref,
                                     const void * src,
                                     int dev,
@@ -614,19 +669,13 @@ void dequant_to_f16_host(DType dtype, const void * src, size_t n_elems, uint16_t
 
 } // namespace
 
-DeviceTensor WeightPool::upload_as_f16(const ShardedGguf & gguf,
-                                       const std::string & name,
-                                       int dev,
-                                       bool required) {
-    auto loc = gguf.find_tensor(name);
-    if (!loc.info) {
-        if (required) throw std::runtime_error("Required tensor missing from GGUF: " + name);
-        return {};
-    }
-    const auto & info = *loc.info;
+DeviceTensor WeightPool::upload_raw_as_f16(const GgufTensorInfo & info,
+                                           const void * src,
+                                           int dev) {
+    const std::string & name = info.name;
     const size_t n_elems = static_cast<size_t>(info.ne[0]) * info.ne[1] * info.ne[2] * info.ne[3];
     std::vector<uint16_t> h_f16(n_elems);
-    dequant_to_f16_host(info.dtype, loc.data(), n_elems, h_f16.data());
+    dequant_to_f16_host(info.dtype, src, n_elems, h_f16.data());
 
     const size_t dst_bytes = n_elems * sizeof(uint16_t);
     cuda_ok(cudaSetDevice(dev), "upload_as_f16 setDevice");
@@ -647,6 +696,30 @@ DeviceTensor WeightPool::upload_as_f16(const ShardedGguf & gguf,
     for (int i = 0; i < 4; ++i) dt.ne[i] = info.ne[i];
     dt.nbytes = dst_bytes;
     return dt;
+}
+
+DeviceTensor WeightPool::upload_as_f16(const GgufFile & gguf,
+                                       const std::string & name,
+                                       int dev,
+                                       bool required) {
+    const GgufTensorInfo * info = gguf.find_tensor(name);
+    if (!info) {
+        if (required) throw std::runtime_error("Required tensor missing from GGUF: " + name);
+        return {};
+    }
+    return upload_raw_as_f16(*info, gguf.tensor_data(*info), dev);
+}
+
+DeviceTensor WeightPool::upload_as_f16(const ShardedGguf & gguf,
+                                       const std::string & name,
+                                       int dev,
+                                       bool required) {
+    auto loc = gguf.find_tensor(name);
+    if (!loc.info) {
+        if (required) throw std::runtime_error("Required tensor missing from GGUF: " + name);
+        return {};
+    }
+    return upload_raw_as_f16(*loc.info, loc.data(), dev);
 }
 
 } // namespace rookery

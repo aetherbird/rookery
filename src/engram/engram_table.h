@@ -5,6 +5,7 @@
 #include "tokenizer/bpe.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -37,9 +38,11 @@ struct EngramConfig {
     int         heads_per_ngram = 8;
     int         n_cols          = 16;  // (ngram_size - 1) * heads_per_ngram (1 for UNIGRAM_PLE)
     int         head_dim        = 96;  // per-head embedding dim (96 for HY4, 256 for DeepSeek)
-    uint64_t    total_rows      = 0;
-    size_t      row_bytes       = 0;
-    uint64_t    fingerprint     = 0;   // FNV-1a 64-bit contract fingerprint over addressing spec + token_map
+    uint64_t    total_rows             = 0;
+    size_t      row_bytes              = 0;
+    uint64_t    fingerprint            = 0;   // FNV-1a 64-bit contract fingerprint over addressing spec + token_map
+    uint64_t    content_fingerprint    = 0;   // FNV-1a 64-bit table content fingerprint (size + dtype + sampled/full weight bytes)
+    uint64_t    addressing_fingerprint = 0;   // FNV-1a 64-bit addressing/tokenizer configuration fingerprint
 
     int32_t     pad_token_id    = 0;
     std::vector<int32_t>  source_layers;     // e.g. [1, 11, 21, 31] or [1, 14]
@@ -56,18 +59,37 @@ struct EngramConfig {
 // Keeps table purely in OS page cache / NVMe (ZERO GPU VRAM, ZERO startup copy).
 class EngramTable {
 public:
-    EngramTable() = default;
+    EngramTable();
+    ~EngramTable();
+    EngramTable(const EngramTable &) = delete;
+    EngramTable & operator=(const EngramTable &) = delete;
+    EngramTable(EngramTable && other) noexcept;
+    EngramTable & operator=(EngramTable && other) noexcept;
 
     // Opens a multi-shard GGUF (shard 1 or any shard) or standalone Engram/PLE GGUF.
     void open(const std::string & path);
 
     const EngramConfig & cfg() const { return cfg_; }
     uint64_t fingerprint() const { return cfg_.fingerprint; }
+    uint64_t content_fingerprint() const { return cfg_.content_fingerprint; }
+    uint64_t addressing_fingerprint() const { return cfg_.addressing_fingerprint; }
     std::string fingerprint_hex() const { return cfg_.fingerprint_hex(); }
     bool has_tokenizer() const { return has_tokenizer_; }
     const BpeTokenizer & tokenizer() const { return tokenizer_; }
     void set_shuffle_salt(uint64_t salt) { shuffle_salt_ = salt; }
     uint64_t shuffle_salt() const { return shuffle_salt_; }
+
+    // Async OS NVMe prefetch & parallel gather controls:
+    // mode: -1 = auto (enabled when table_nbytes > avail_ram * 0.6 or n_rows >= 64), 0 = off, 1 = force on.
+    // Overridable via ROOKERY_ENGRAM_NVME_PREFETCH=0|1 and ROOKERY_ENGRAM_THREADS=N.
+    void set_nvme_prefetch_mode(int mode);
+    int  nvme_prefetch_mode() const { return nvme_prefetch_mode_; }
+    bool table_exceeds_ram() const { return table_exceeds_ram_; }
+    bool should_nvme_prefetch(int n_rows) const;
+    const char * nvme_prefetch_backend_name() const;
+    void set_parallel_threads(int n_threads);
+    int  parallel_threads() const { return parallel_threads_; }
+    void set_parallel_min_rows(int min_rows) { parallel_min_rows_ = min_rows; }
 
     // Exact N-gram hash matching hy_v4_flash / deepseek41 (or direct row lookup for UNIGRAM_PLE).
     // `seq_tokens` is the full (or window) source-tokenizer sequence; hashes positions [start_idx .. start_idx + n_toks).
@@ -79,24 +101,44 @@ public:
                      std::vector<int32_t> & out_row_ids,
                      std::vector<float> & out_valid) const;
 
-    // Non-blocking OS/CPU prefetch of table rows (overlaps NVMe/RAM latency with early GPU layers).
+    // Non-blocking OS/CPU prefetch of table rows (overlaps NVMe/RAM latency with early layers).
+    // Warm-RAM small batches (T=1) only emit CPU __builtin_prefetch (zero syscalls).
+    // Cold/large batches issue single-syscall batched process_madvise / io_uring MADV_WILLNEED.
     void prefetch_rows(const int32_t * row_ids, int n_rows) const;
 
     // Gathers `n_toks * cfg_.n_cols` rows from mmap'd table and dequantizes into `out_f32[n_toks, cfg_.engram_dim()]`.
     // Supports F8_E4M3 (HY4), IQ4_NL (DeepSeek), Q8_0, F16, BF16, F32 natively.
+    // Runs inline for warm-RAM small steps and uses a persistent worker pool for cold NVMe / large batches.
     void gather_dequant_f32(const int32_t * row_ids,
                             const float * valid_mask,
                             int n_toks,
                             float * out_f32) const;
 
 private:
+    struct AsyncIoState;
+    struct GatherPool;
+
+    void gather_dequant_range(const int32_t * row_ids,
+                              const float * valid_mask,
+                              int r_begin,
+                              int r_end,
+                              float * out_f32) const;
+
     EngramConfig     cfg_;
     GgufFile         table_gguf_;
-    const uint8_t *  table_base_    = nullptr;
-    size_t           table_nbytes_  = 0;
+    const uint8_t *  table_base_       = nullptr;
+    size_t           table_nbytes_     = 0;
     BpeTokenizer     tokenizer_;
-    bool             has_tokenizer_ = false;
-    uint64_t         shuffle_salt_  = 0;
+    bool             has_tokenizer_    = false;
+    uint64_t         shuffle_salt_     = 0;
+
+    size_t           avail_ram_bytes_    = 0;
+    bool             table_exceeds_ram_  = false;
+    int              nvme_prefetch_mode_ = -1; // -1=auto, 0=off, 1=on
+    int              parallel_threads_   = 0;  // <=0 resolved at open()
+    int              parallel_min_rows_  = 64; // warm-RAM threshold (cold NVMe uses 8)
+    mutable std::unique_ptr<AsyncIoState> async_io_;
+    mutable std::unique_ptr<GatherPool>   gather_pool_;
 };
 
 } // namespace rookery

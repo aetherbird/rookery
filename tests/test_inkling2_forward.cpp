@@ -33,6 +33,10 @@ int main(int argc, char ** argv) {
     int  pp_test   = 0;
     int  fill_ctx  = 0;
     bool use_graph = true;
+    std::string resmoe_path;
+    float       resmoe_scale = 1.0f;
+    std::string dump_logits_path;
+    std::string tokens_csv;
     rookery::KvCacheType kv_type = rookery::KvCacheType::Q8_0;
 
     for (int i = 2; i < argc; ++i) {
@@ -46,6 +50,10 @@ int main(int argc, char ** argv) {
         else if (a == "--no-graph")                use_graph = false;
         else if (a == "--kv-f16")                  kv_type = rookery::KvCacheType::F16;
         else if (a == "--kv" && i + 1 < argc)      kv_type = rookery::parse_kv_cache_type(argv[++i]);
+        else if (a == "--resmoe" && i + 1 < argc)  resmoe_path = argv[++i];
+        else if (a == "--resmoe-scale" && i + 1 < argc) resmoe_scale = std::strtof(argv[++i], nullptr);
+        else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
+        else if (a == "--tokens" && i + 1 < argc)  tokens_csv = argv[++i];
     }
 
     auto topo = rookery::discover_topology();
@@ -56,7 +64,7 @@ int main(int argc, char ** argv) {
         auto sg = rookery::ShardedGguf::open(path);
         tok.load(sg.meta());
     }
-    auto prompt = tok.encode(prompt_str, false, true);
+    auto prompt = tokens_csv.empty() ? tok.encode(prompt_str, false, true) : parse_ints(tokens_csv);
     if (fill_ctx > 0 && static_cast<int>(prompt.size()) < fill_ctx) {
         const std::string para =
             "In modern GPU inference engines, batched prompt prefill groups routed MoE tokens by expert so each "
@@ -84,6 +92,7 @@ int main(int argc, char ** argv) {
     rookery::Inkling2LoopModel model;
     model.set_use_cuda_graphs(use_graph);
     model.load(path, gpus, max_ctx, kv_type);
+    if (!resmoe_path.empty()) model.load_resmoe(resmoe_path, resmoe_scale);
 
     if (pp_test > 0) {
         const std::string para =
@@ -206,6 +215,15 @@ int main(int argc, char ** argv) {
     std::printf("Prefill top-5:");
     for (int k = 0; k < 5; ++k) std::printf("  [%d '%s']=%.4f", idx[k], tok.decode_token(idx[k]).c_str(), logits[idx[k]]);
     std::printf("\nPrefill (%zu tok): %.2f ms (%.1f tok/s)\n", prompt.size(), pp_ms, prompt.size() * 1000.0 / pp_ms);
+    if (!dump_logits_path.empty()) {
+        FILE * fp = std::fopen(dump_logits_path.c_str(), "wb");
+        if (fp) {
+            std::fwrite(logits.data(), sizeof(float), logits.size(), fp);
+            std::fclose(fp);
+            std::printf("Dumped %zu logits to %s\n", logits.size(), dump_logits_path.c_str());
+        }
+    }
+    if (n_gen <= 0) return 0;
 
     int32_t cur_tok = idx[0];
     int32_t cur_pos = static_cast<int32_t>(prompt.size());

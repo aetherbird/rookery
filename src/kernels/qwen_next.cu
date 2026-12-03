@@ -386,6 +386,58 @@ __global__ void gqa_kv_write_q8_0_d256_kernel(
     qstore(v, v_cache);
 }
 
+__device__ __forceinline__ float warp_signed_amax_d256(float v) {
+    float best = v;
+    float ab   = fabsf(v);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov  = __shfl_down_sync(0xffffffffu, best, offset);
+        const float oab = fabsf(ov);
+        if (oab > ab) { best = ov; ab = oab; }
+    }
+    return __shfl_sync(0xffffffffu, best, 0);
+}
+
+__global__ void gqa_kv_write_q4_0_d256_kernel(
+    const float *   __restrict__ k,
+    const float *   __restrict__ v,
+    BlockQ4_0 *     __restrict__ k_cache,
+    BlockQ4_0 *     __restrict__ v_cache,
+    const int32_t * __restrict__ pos,
+    int T, int n_kv) {
+
+    const int total_b = n_kv * 8; // 8 Q4_0 blocks per 256-dim head
+    const int b = blockIdx.x * blockDim.y + threadIdx.y;
+    const int t = blockIdx.y;
+    if (t >= T || b >= total_b) return;
+
+    const int lane = threadIdx.x;
+    const size_t src_off = static_cast<size_t>(t) * (n_kv * 256) + b * 32 + lane;
+    const size_t dst_b   = static_cast<size_t>(pos[t]) * total_b + b;
+
+    auto qstore = [&](const float * src, BlockQ4_0 * dst) {
+        const float val   = src[src_off];
+        const float max_v = warp_signed_amax_d256(val);
+        const float d     = max_v * (-0.125f);
+        const float id    = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        int qi = static_cast<int>(floorf(val * id + 8.5f));
+        if (qi < 0)  qi = 0;
+        if (qi > 15) qi = 15;
+        const uint32_t q    = static_cast<uint32_t>(qi);
+        const uint32_t q_lo = __shfl_sync(0xffffffffu, q, (lane << 1) & 31);
+        const uint32_t q_hi = __shfl_sync(0xffffffffu, q, ((lane << 1) | 1) & 31);
+        if (lane == 0) {
+            __half dh = __float2half_rn(d);
+            dst[dst_b].d = *reinterpret_cast<uint16_t *>(&dh);
+        }
+        if (lane < 16) {
+            dst[dst_b].qs[lane] = static_cast<uint8_t>(q_lo | (q_hi << 4));
+        }
+    };
+    qstore(k, k_cache);
+    qstore(v, v_cache);
+}
+
 __global__ void gqa_kv_write_f16_d256_kernel(
     const float *   __restrict__ k,
     const float *   __restrict__ v,
@@ -402,8 +454,8 @@ __global__ void gqa_kv_write_f16_d256_kernel(
     v_cache[dst] = __float2half_rn(v[src]);
 }
 
-// Split-K GQA Decode (head_dim=256, 8 dims/lane per warp; safe 2-byte aligned BlockQ8_0 reads!)
-template <bool KV_Q8_0, int SPLITS>
+// Split-K GQA Decode (head_dim=256, 8 dims/lane per warp; safe 2-byte aligned BlockQ8_0/BlockQ4_0 reads!)
+template <KvCacheType KV_TYPE, int SPLITS>
 __global__ void gqa_attn_d256_splitk_kernel(
     const float *   __restrict__ q,       // [T, n_head, 256]
     const void *    __restrict__ k_cache, // [max_ctx, n_kv, 256]
@@ -436,12 +488,12 @@ __global__ void gqa_attn_d256_splitk_kernel(
     float4 o0 = make_float4(0, 0, 0, 0);
     float4 o1 = make_float4(0, 0, 0, 0);
 
-    const int blk_in_h = lane >> 2;      // 0..7 (8 Q8_0 blocks in 256 dims)
+    const int blk_in_h = lane >> 2;      // 0..7 (8 Q8_0/Q4_0 blocks in 256 dims)
     const int off_in_b = (lane & 3) * 8; // 0, 8, 16, 24
 
     for (int p = p0; p < p1; ++p) {
         float4 k0, k1, v0, v1;
-        if constexpr (KV_Q8_0) {
+        if constexpr (KV_TYPE == KvCacheType::Q8_0) {
             const size_t bidx = (static_cast<size_t>(p) * n_kv + kvh) * 8 + blk_in_h;
             const BlockQ8_0 & kb = static_cast<const BlockQ8_0 *>(k_cache)[bidx];
             const BlockQ8_0 & vb = static_cast<const BlockQ8_0 *>(v_cache)[bidx];
@@ -465,6 +517,37 @@ __global__ void gqa_attn_d256_splitk_kernel(
                              vd * static_cast<int8_t>(vb2 & 0xFF), vd * static_cast<int8_t>(vb2 >> 8));
             v1 = make_float4(vd * static_cast<int8_t>(vc & 0xFF),  vd * static_cast<int8_t>(vc >> 8),
                              vd * static_cast<int8_t>(vd2 & 0xFF), vd * static_cast<int8_t>(vd2 >> 8));
+        } else if constexpr (KV_TYPE == KvCacheType::Q4_0) {
+            const size_t bidx = (static_cast<size_t>(p) * n_kv + kvh) * 8 + blk_in_h;
+            const BlockQ4_0 & kb = static_cast<const BlockQ4_0 *>(k_cache)[bidx];
+            const BlockQ4_0 & vb = static_cast<const BlockQ4_0 *>(v_cache)[bidx];
+            __half kdh, vdh;
+            *reinterpret_cast<uint16_t *>(&kdh) = __ldg(&kb.d);
+            *reinterpret_cast<uint16_t *>(&vdh) = __ldg(&vb.d);
+            const float kd = __half2float(kdh), vd = __half2float(vdh);
+            const int q_off = (lane & 3) * 4;
+            const uint16_t k01 = __ldg(reinterpret_cast<const uint16_t *>(&kb.qs[q_off + 0]));
+            const uint16_t k23 = __ldg(reinterpret_cast<const uint16_t *>(&kb.qs[q_off + 2]));
+            const uint16_t v01 = __ldg(reinterpret_cast<const uint16_t *>(&vb.qs[q_off + 0]));
+            const uint16_t v23 = __ldg(reinterpret_cast<const uint16_t *>(&vb.qs[q_off + 2]));
+            const uint32_t kb0 = k01 & 0xFFu, kb1 = k01 >> 8, kb2 = k23 & 0xFFu, kb3 = k23 >> 8;
+            const uint32_t vb0 = v01 & 0xFFu, vb1 = v01 >> 8, vb2 = v23 & 0xFFu, vb3 = v23 >> 8;
+            k0 = make_float4(kd * static_cast<float>(static_cast<int>(kb0 & 0xFu) - 8),
+                             kd * static_cast<float>(static_cast<int>(kb0 >> 4)   - 8),
+                             kd * static_cast<float>(static_cast<int>(kb1 & 0xFu) - 8),
+                             kd * static_cast<float>(static_cast<int>(kb1 >> 4)   - 8));
+            k1 = make_float4(kd * static_cast<float>(static_cast<int>(kb2 & 0xFu) - 8),
+                             kd * static_cast<float>(static_cast<int>(kb2 >> 4)   - 8),
+                             kd * static_cast<float>(static_cast<int>(kb3 & 0xFu) - 8),
+                             kd * static_cast<float>(static_cast<int>(kb3 >> 4)   - 8));
+            v0 = make_float4(vd * static_cast<float>(static_cast<int>(vb0 & 0xFu) - 8),
+                             vd * static_cast<float>(static_cast<int>(vb0 >> 4)   - 8),
+                             vd * static_cast<float>(static_cast<int>(vb1 & 0xFu) - 8),
+                             vd * static_cast<float>(static_cast<int>(vb1 >> 4)   - 8));
+            v1 = make_float4(vd * static_cast<float>(static_cast<int>(vb2 & 0xFu) - 8),
+                             vd * static_cast<float>(static_cast<int>(vb2 >> 4)   - 8),
+                             vd * static_cast<float>(static_cast<int>(vb3 & 0xFu) - 8),
+                             vd * static_cast<float>(static_cast<int>(vb3 >> 4)   - 8));
         } else {
             const size_t off = (static_cast<size_t>(p) * n_kv + kvh) * 64 + lane * 2;
             uint2 pk0 = __ldg(&static_cast<const uint2 *>(k_cache)[off + 0]);
@@ -574,7 +657,7 @@ __global__ void gqa_d256_q_to_kvh_kernel(
     qm[((static_cast<size_t>(kvh) * (T * gqa) + t * gqa + gh) * 256) + d] = qwen_f32_to_mat<TMat>(q[idx] * scale);
 }
 
-template <bool KV_Q8_0, typename TMat>
+template <KvCacheType KV_TYPE, typename TMat>
 __global__ void gqa_d256_dequant_kv_tile_kernel(
     const void * __restrict__ k_cache, const void * __restrict__ v_cache,
     TMat * __restrict__ km, TMat * __restrict__ vm,
@@ -584,7 +667,7 @@ __global__ void gqa_d256_dequant_kv_tile_kernel(
     if (c >= kc) return;
     const int gp = k0 + c;
     const size_t dst_base = (static_cast<size_t>(kvh) * kc + c) * 256;
-    if constexpr (KV_Q8_0) {
+    if constexpr (KV_TYPE == KvCacheType::Q8_0) {
         const int b    = threadIdx.y; // 0..7
         const int lane = threadIdx.x; // 0..31
         const size_t bidx = (static_cast<size_t>(gp) * n_kv + kvh) * 8 + b;
@@ -595,6 +678,21 @@ __global__ void gqa_d256_dequant_kv_tile_kernel(
         *reinterpret_cast<uint16_t *>(&vdh) = __ldg(&vb.d);
         km[dst_base + b * 32 + lane] = qwen_f32_to_mat<TMat>(__half2float(kdh) * static_cast<float>(__ldg(&kb.qs[lane])));
         vm[dst_base + b * 32 + lane] = qwen_f32_to_mat<TMat>(__half2float(vdh) * static_cast<float>(__ldg(&vb.qs[lane])));
+    } else if constexpr (KV_TYPE == KvCacheType::Q4_0) {
+        const int b    = threadIdx.y; // 0..7
+        const int lane = threadIdx.x; // 0..31
+        const size_t bidx = (static_cast<size_t>(gp) * n_kv + kvh) * 8 + b;
+        const BlockQ4_0 & kb = static_cast<const BlockQ4_0 *>(k_cache)[bidx];
+        const BlockQ4_0 & vb = static_cast<const BlockQ4_0 *>(v_cache)[bidx];
+        __half kdh, vdh;
+        *reinterpret_cast<uint16_t *>(&kdh) = __ldg(&kb.d);
+        *reinterpret_cast<uint16_t *>(&vdh) = __ldg(&vb.d);
+        const uint8_t kqb = __ldg(&kb.qs[lane >> 1]);
+        const uint8_t vqb = __ldg(&vb.qs[lane >> 1]);
+        const int kq = (lane & 1) ? static_cast<int>(kqb >> 4) : static_cast<int>(kqb & 0xFu);
+        const int vq = (lane & 1) ? static_cast<int>(vqb >> 4) : static_cast<int>(vqb & 0xFu);
+        km[dst_base + b * 32 + lane] = qwen_f32_to_mat<TMat>(__half2float(kdh) * static_cast<float>(kq - 8));
+        vm[dst_base + b * 32 + lane] = qwen_f32_to_mat<TMat>(__half2float(vdh) * static_cast<float>(vq - 8));
     } else {
         const int d = threadIdx.x; // 0..255
         const size_t src = (static_cast<size_t>(gp) * n_kv + kvh) * 256 + d;
@@ -1572,13 +1670,18 @@ void launch_qwen_k_norm_rope_d256(
 
 void launch_gqa_kv_write_d256(
     const float * d_k, const float * d_v,
-    void * d_k_cache, void * d_v_cache, bool kv_is_q8_0,
+    void * d_k_cache, void * d_v_cache, KvCacheType kv_type,
     const int32_t * d_pos, int T, int n_kv, cudaStream_t stream) {
-    if (kv_is_q8_0) {
+    if (kv_type == KvCacheType::Q8_0) {
         const int total_b = n_kv * 8;
         constexpr int wpb = 8;
         gqa_kv_write_q8_0_d256_kernel<<<dim3((total_b + wpb - 1) / wpb, T), dim3(32, wpb), 0, stream>>>(
             d_k, d_v, static_cast<BlockQ8_0 *>(d_k_cache), static_cast<BlockQ8_0 *>(d_v_cache), d_pos, T, n_kv);
+    } else if (kv_type == KvCacheType::Q4_0) {
+        const int total_b = n_kv * 8;
+        constexpr int wpb = 8;
+        gqa_kv_write_q4_0_d256_kernel<<<dim3((total_b + wpb - 1) / wpb, T), dim3(32, wpb), 0, stream>>>(
+            d_k, d_v, static_cast<BlockQ4_0 *>(d_k_cache), static_cast<BlockQ4_0 *>(d_v_cache), d_pos, T, n_kv);
     } else {
         const int kv_dim = n_kv * 256;
         gqa_kv_write_f16_d256_kernel<<<dim3((kv_dim + 255) / 256, T), 256, 0, stream>>>(
@@ -1587,7 +1690,7 @@ void launch_gqa_kv_write_d256(
 }
 
 void launch_gqa_attn_d256(
-    const float * d_q, const void * d_k_cache, const void * d_v_cache, bool kv_is_q8_0,
+    const float * d_q, const void * d_k_cache, const void * d_v_cache, KvCacheType kv_type,
     const int32_t * d_pos, float * d_out, void * d_scratch, size_t scratch_bytes,
     int T, int n_head, int n_kv, float scale,
     cublasHandle_t cublas, int kv_len_max, cudaStream_t stream) {
@@ -1634,11 +1737,14 @@ void launch_gqa_attn_d256(
 
                 for (int k0 = 0; k0 < kv_len_max; k0 += K_TILE) {
                     const int kc = (k0 + K_TILE < kv_len_max) ? K_TILE : (kv_len_max - k0);
-                    if (kv_is_q8_0) {
-                        gqa_d256_dequant_kv_tile_kernel<true, __half><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
+                    if (kv_type == KvCacheType::Q8_0) {
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::Q8_0, __half><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
+                            d_k_cache, d_v_cache, d_k16, d_v16, k0, kc, n_kv);
+                    } else if (kv_type == KvCacheType::Q4_0) {
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::Q4_0, __half><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
                             d_k_cache, d_v_cache, d_k16, d_v16, k0, kc, n_kv);
                     } else {
-                        gqa_d256_dequant_kv_tile_kernel<false, __half><<<dim3(n_kv, kc), 256, 0, stream>>>(
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::F16, __half><<<dim3(n_kv, kc), 256, 0, stream>>>(
                             d_k_cache, d_v_cache, d_k16, d_v16, k0, kc, n_kv);
                     }
                     cublasGemmStridedBatchedEx(
@@ -1704,11 +1810,14 @@ void launch_gqa_attn_d256(
 
                 for (int k0 = 0; k0 < kv_len_max; k0 += K_TILE) {
                     const int kc = (k0 + K_TILE < kv_len_max) ? K_TILE : (kv_len_max - k0);
-                    if (kv_is_q8_0) {
-                        gqa_d256_dequant_kv_tile_kernel<true, __half><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
+                    if (kv_type == KvCacheType::Q8_0) {
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::Q8_0, __half><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
+                            d_k_cache, d_v_cache, d_k16, d_v16, k0, kc, n_kv);
+                    } else if (kv_type == KvCacheType::Q4_0) {
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::Q4_0, __half><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
                             d_k_cache, d_v_cache, d_k16, d_v16, k0, kc, n_kv);
                     } else {
-                        gqa_d256_dequant_kv_tile_kernel<false, __half><<<dim3(n_kv, kc), 256, 0, stream>>>(
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::F16, __half><<<dim3(n_kv, kc), 256, 0, stream>>>(
                             d_k_cache, d_v_cache, d_k16, d_v16, k0, kc, n_kv);
                     }
                     cublasHgemmStridedBatched(
@@ -1771,11 +1880,14 @@ void launch_gqa_attn_d256(
 
                 for (int k0 = 0; k0 < kv_len_max; k0 += K_TILE) {
                     const int kc = (k0 + K_TILE < kv_len_max) ? K_TILE : (kv_len_max - k0);
-                    if (kv_is_q8_0) {
-                        gqa_d256_dequant_kv_tile_kernel<true, float><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
+                    if (kv_type == KvCacheType::Q8_0) {
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::Q8_0, float><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
+                            d_k_cache, d_v_cache, d_k32, d_v32, k0, kc, n_kv);
+                    } else if (kv_type == KvCacheType::Q4_0) {
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::Q4_0, float><<<dim3(n_kv, kc), dim3(32, 8), 0, stream>>>(
                             d_k_cache, d_v_cache, d_k32, d_v32, k0, kc, n_kv);
                     } else {
-                        gqa_d256_dequant_kv_tile_kernel<false, float><<<dim3(n_kv, kc), 256, 0, stream>>>(
+                        gqa_d256_dequant_kv_tile_kernel<KvCacheType::F16, float><<<dim3(n_kv, kc), 256, 0, stream>>>(
                             d_k_cache, d_v_cache, d_k32, d_v32, k0, kc, n_kv);
                     }
                     cublasSgemmStridedBatched(
@@ -1814,8 +1926,9 @@ void launch_gqa_attn_d256(
         float * pl = pm + n_slots;
         float * po = pl + n_slots;
         dim3 grid(n_head, S, T);
-        if (kv_is_q8_0) gqa_attn_d256_splitk_kernel<true,  S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
-        else            gqa_attn_d256_splitk_kernel<false, S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
+        if (kv_type == KvCacheType::Q8_0)      gqa_attn_d256_splitk_kernel<KvCacheType::Q8_0, S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
+        else if (kv_type == KvCacheType::Q4_0) gqa_attn_d256_splitk_kernel<KvCacheType::Q4_0, S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
+        else                                   gqa_attn_d256_splitk_kernel<KvCacheType::F16,  S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
         gqa_attn_d256_reduce_kernel<S><<<dim3(n_head, T), 32, 0, stream>>>(pm, pl, po, d_out, n_head);
     } else {
         constexpr int S = 1;
@@ -1824,8 +1937,9 @@ void launch_gqa_attn_d256(
         float * pl = pm + n_slots;
         float * po = pl + n_slots;
         dim3 grid(n_head, 1, T);
-        if (kv_is_q8_0) gqa_attn_d256_splitk_kernel<true,  S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
-        else            gqa_attn_d256_splitk_kernel<false, S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
+        if (kv_type == KvCacheType::Q8_0)      gqa_attn_d256_splitk_kernel<KvCacheType::Q8_0, S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
+        else if (kv_type == KvCacheType::Q4_0) gqa_attn_d256_splitk_kernel<KvCacheType::Q4_0, S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
+        else                                   gqa_attn_d256_splitk_kernel<KvCacheType::F16,  S><<<grid, 32, 0, stream>>>(d_q, d_k_cache, d_v_cache, d_pos, pm, pl, po, n_head, n_kv, scale);
         gqa_attn_d256_reduce_kernel<S><<<dim3(n_head, T), 32, 0, stream>>>(pm, pl, po, d_out, n_head);
     }
 }

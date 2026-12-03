@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/model_interface.h"
 #include "gguf/loader.h"
 #include "gguf/reader.h"
+#include "models/maxwell_moe_config.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -11,47 +13,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct LayerHook {
-    virtual ~LayerHook() = default;
-    virtual bool hooks_layer(int /*layer_idx*/) const { return true; }
-    virtual void on_post_layer(int layer_idx, int device, float * d_inpL, int n_tokens, int n_embd, int hc, cudaStream_t stream) = 0;
-};
-
-struct MaxwellConfig {
-    int   n_blocks             = 46;
-    int   n_layers             = 45;
-    int   n_dense_lead         = 3;
-    int   n_nextn              = 1;
-    int   n_embd               = 2048;
-    int   n_ff_dense           = 6144;
-    int   n_vocab              = 200704;
-    int   n_head               = 32;
-    int   n_head_kv            = 4;
-    int   head_dim             = 128;
-    int   n_expert             = 256;
-    int   n_expert_used        = 12;
-    int   n_expert_shared      = 1;
-    int   n_ff_exp             = 512;
-    int   n_ff_shexp           = 1024;
-    bool  expert_weights_norm  = true;
-    float expert_weights_scale = 1.0f;
-    int   hc_mult              = 4;
-    int   hc_sinkhorn_iters    = 20;
-    float hc_eps               = 1e-6f;
-    float rms_eps              = 1e-6f;
-    float rope_freq_base       = 20000000.0f;
-    int         max_ctx        = 4096;
-    KvCacheType kv_type        = KvCacheType::Q8_0;
-    // MSA block-sparse attention params
-    int   idx_n_head           = 4;
-    int   idx_head_dim         = 128;
-    int   idx_top_k            = 16;
-    int   idx_blk_size         = 128;
-    int   idx_local_blks       = 8;
-    int   idx_prefix_blks      = 8;
-    int   idx_dense_prefix     = 16384;
-};
 
 struct MaxwellLayerWeights {
     int device = 0;
@@ -68,6 +29,7 @@ struct MaxwellLayerWeights {
 
     DeviceTensor ffn_gate_inp, ffn_exp_probs_b;
     DeviceTensor ffn_gate_exps, ffn_up_exps, ffn_down_exps;
+    DeviceTensor ffn_gate_exps_r, ffn_up_exps_r, ffn_down_exps_r; // remote GPU1 slice [split_e, n_expert)
     DeviceTensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 };
 
@@ -78,12 +40,6 @@ struct MaxwellMtpWeights {
     DeviceTensor        shared_head_norm;
     DeviceTensor        hc_head_fn, hc_head_base, hc_head_scale;
     DeviceTensor        tok_embd; // shared with tok_embd_ when on same GPU, else copy on last_dev
-};
-
-struct MtpStats {
-    int steps    = 0;
-    int accepted = 0;
-    int emitted  = 0;
 };
 
 class MaxwellMoeModel {
@@ -153,8 +109,10 @@ private:
         cudaStream_t    stream          = nullptr;
         cudaEvent_t     done_event      = nullptr;
         cublasHandle_t  cublas          = nullptr;
-        cudaGraphExec_t decode_graph_t1 = nullptr;
-        cudaGraphExec_t decode_graph_t2 = nullptr;
+        cudaGraphExec_t decode_graph_t1       = nullptr;
+        cudaGraphExec_t decode_graph_t2       = nullptr;
+        cudaGraphExec_t decode_graph_t1_dense = nullptr;
+        cudaGraphExec_t decode_graph_t2_dense = nullptr;
 
         float *   d_inpL      = nullptr;
         float *   d_inpL_alt  = nullptr;
@@ -185,19 +143,26 @@ private:
         int32_t * d_msa_blocks = nullptr; // [max_batch, idx_n_head, K_max]
         int32_t * d_msa_kcnt   = nullptr; // [max_batch]
 
-        // MTP scratch on last GPU
+        // MTP scratch on mtp_gi_ GPU
         float *   d_mtp_e      = nullptr; // [max_batch, n_embd]
         float *   d_mtp_eh_in  = nullptr; // [max_batch * 4, 2 * n_embd]
         float *   d_mtp_inpL   = nullptr; // [max_batch, 4, n_embd]
         float *   d_mtp_alt    = nullptr; // [max_batch, 4, n_embd]
         int32_t * d_mtp_tok    = nullptr; // [max_batch]
         int32_t * d_mtp_pos    = nullptr; // [max_batch]
+
+        // Concurrent asymmetric expert-split scratch & sync
+        float *     d_remote_out = nullptr; // [max_batch, n_embd] on GPU 0 (prefill)
+        int32_t *   d_step_id    = nullptr; // [1] monotonic step counter for mapped-host spin-sync
+        cudaEvent_t router_done  = nullptr;
     };
 
-    void run_gpu_segment(size_t gi, int T, bool run_argmax, bool logits_all_t = false, int kv_len_max = 0);
+    void run_gpu_segment(size_t gi, int T, bool run_argmax, bool logits_all_t = false, int kv_len_max = 0,
+                         bool msa_dense_fast = false, bool use_mapped_sync = false);
     void run_head_on_head_gpu(int head_T, bool run_argmax);
-    void run_mtp_body_on_last_gpu(const float * d_h_states, int T_mtp, int kv_len_max = 0);
+    void run_mtp_body_on_last_gpu(const float * d_h_states, int T_mtp, int kv_len_max = 0, bool use_mapped_sync = false);
     int32_t run_mtp_on_last_gpu(const int32_t * h_tokens, const float * d_h_states, const int32_t * h_positions, int T_mtp);
+    void capture_es_worker_graph(int T, bool is_mtp);
     void capture_decode_graphs(int T);
     void invalidate_graphs() noexcept;
 
@@ -216,21 +181,36 @@ private:
     void *                           v_cache_mtp_ = nullptr;
     std::vector<DevRuntime>          runtimes_;
     // Asymmetric dual-GPU mode: cold token_embd on last GPU, hot lm_head on GPU 0, max layers on GPU 0!
-    bool                             asym_mode_       = false;
-    size_t                           embd_gi_         = 0;
-    size_t                           head_gi_         = 0;
-    cudaGraphExec_t                  graph_embd_t1_   = nullptr;
-    cudaGraphExec_t                  graph_embd_t2_   = nullptr;
-    cudaGraphExec_t                  graph_head_t1_   = nullptr;
-    cudaGraphExec_t                  graph_head_t2_   = nullptr;
-    cudaGraphExec_t                  graph_mtp_t1_    = nullptr;
-    cudaGraphExec_t                  graph_mtp_t2_    = nullptr;
-    int                              max_batch_       = 512;
-    bool                             use_cuda_graphs_ = true;
-    bool                             graphs_t1_ready_ = false;
-    bool                             graphs_t2_ready_ = false;
-    int                              mtp_pos_offset_  = 0; // 0 = pair (h_p, x_{p+1}) at pos p; 1 = at pos p+1
-    LayerHook *                      hook_            = nullptr;
+    // When expert_split_mode_ is active, ALL layers + KV + MTP live on GPU 0 with experts [0, split_e_)
+    // while GPU 1 holds cold token_embd + experts [split_e_, n_expert) and runs 100% concurrently via
+    // zero-copy mapped-host dual-graph spin-sync!
+    bool                             asym_mode_             = false;
+    bool                             expert_split_mode_     = false;
+    int                              split_e_               = 0;
+    size_t                           embd_gi_               = 0;
+    size_t                           head_gi_               = 0;
+    size_t                           mtp_gi_                = 0;
+    void *                           h_split_slots_         = nullptr; // cudaHostAllocMapped
+    void *                           d_split_slots_0_       = nullptr;
+    void *                           d_split_slots_1_       = nullptr;
+    int                              split_slot_count_      = 0;
+    int32_t                          split_step_id_         = 0;
+    cudaGraphExec_t                  graph_embd_t1_         = nullptr;
+    cudaGraphExec_t                  graph_embd_t2_         = nullptr;
+    cudaGraphExec_t                  graph_head_t1_         = nullptr;
+    cudaGraphExec_t                  graph_head_t2_         = nullptr;
+    cudaGraphExec_t                  graph_mtp_t1_          = nullptr;
+    cudaGraphExec_t                  graph_mtp_t2_          = nullptr;
+    cudaGraphExec_t                  graph_es_worker_t1_    = nullptr;
+    cudaGraphExec_t                  graph_es_worker_t2_    = nullptr;
+    cudaGraphExec_t                  graph_es_mtp_w_t1_     = nullptr;
+    cudaGraphExec_t                  graph_es_mtp_w_t2_     = nullptr;
+    int                              max_batch_             = 512;
+    bool                             use_cuda_graphs_       = true;
+    bool                             graphs_t1_ready_       = false;
+    bool                             graphs_t2_ready_       = false;
+    int                              mtp_pos_offset_        = 0; // 0 = pair (h_p, x_{p+1}) at pos p; 1 = at pos p+1
+    LayerHook *                      hook_                  = nullptr;
 };
 
 } // namespace rookery

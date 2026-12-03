@@ -1,4 +1,6 @@
 #include "cpu/qwen35_cpu.h"
+#include "engram/engram_sidecar.h"
+#include "models/qwen35_runner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,10 +46,14 @@ inline float32x4_t q35_vexpq_f32_fast(float32x4_t x) {
 }
 #endif
 
-inline size_t q35_kv_head_stride_bytes(int head_dim, bool kv_q8_0) {
-    if (kv_q8_0) {
+inline size_t q35_kv_head_stride_bytes(int head_dim, KvCacheType kv_type) {
+    if (kv_type == KvCacheType::Q8_0) {
         const size_t d_bytes = static_cast<size_t>(head_dim >> 5) * sizeof(uint16_t);
         return static_cast<size_t>(head_dim) + ((d_bytes + 31u) & ~size_t(31));
+    }
+    if (kv_type == KvCacheType::Q4_0) {
+        const size_t d_bytes = static_cast<size_t>(head_dim >> 5) * sizeof(uint16_t);
+        return static_cast<size_t>(head_dim >> 1) + ((d_bytes + 31u) & ~size_t(31));
     }
     return static_cast<size_t>(head_dim) * sizeof(uint16_t);
 }
@@ -76,59 +82,61 @@ void q35_conv1d_silu_l2(
 
     const int conv_dim = (2 * n_k_heads + n_v_heads) * d_state;
     pool.parallel_for_blocked(conv_dim, 64, [&](int c0, int c1, int) {
-        const int nc = c1 - c0;
         alignas(64) float s0[64], s1[64], s2[64];
         alignas(64) float w0[64], w1[64], w2[64], w3[64];
-        for (int i = 0; i < nc; ++i) {
-            const int c = c0 + i;
-            s0[i] = conv_state[0 * conv_dim + c];
-            s1[i] = conv_state[1 * conv_dim + c];
-            s2[i] = conv_state[2 * conv_dim + c];
-            w0[i] = w[c * 4 + 0];
-            w1[i] = w[c * 4 + 1];
-            w2[i] = w[c * 4 + 2];
-            w3[i] = w[c * 4 + 3];
-        }
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        const float32x4_t v1 = vdupq_n_f32(1.0f);
-#endif
-        for (int t = 0; t < T; ++t) {
-            const float * xt = x   + static_cast<size_t>(t) * conv_dim + c0;
-            float *       ot = out + static_cast<size_t>(t) * conv_dim + c0;
-            int i = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-            for (; i + 8 <= nc; i += 8) {
-                const float32x4_t vs0a = vld1q_f32(s0 + i + 0), vs0b = vld1q_f32(s0 + i + 4);
-                const float32x4_t vs1a = vld1q_f32(s1 + i + 0), vs1b = vld1q_f32(s1 + i + 4);
-                const float32x4_t vs2a = vld1q_f32(s2 + i + 0), vs2b = vld1q_f32(s2 + i + 4);
-                const float32x4_t vxa  = vld1q_f32(xt + i + 0), vxb  = vld1q_f32(xt + i + 4);
-                float32x4_t aa = vmulq_f32(vs0a, vld1q_f32(w0 + i + 0));
-                float32x4_t ab = vmulq_f32(vs0b, vld1q_f32(w0 + i + 4));
-                aa = vfmaq_f32(aa, vs1a, vld1q_f32(w1 + i + 0));
-                ab = vfmaq_f32(ab, vs1b, vld1q_f32(w1 + i + 4));
-                aa = vfmaq_f32(aa, vs2a, vld1q_f32(w2 + i + 0));
-                ab = vfmaq_f32(ab, vs2b, vld1q_f32(w2 + i + 4));
-                aa = vfmaq_f32(aa, vxa,  vld1q_f32(w3 + i + 0));
-                ab = vfmaq_f32(ab, vxb,  vld1q_f32(w3 + i + 4));
-                vst1q_f32(s0 + i + 0, vs1a); vst1q_f32(s0 + i + 4, vs1b);
-                vst1q_f32(s1 + i + 0, vs2a); vst1q_f32(s1 + i + 4, vs2b);
-                vst1q_f32(s2 + i + 0, vxa);  vst1q_f32(s2 + i + 4, vxb);
-                vst1q_f32(ot + i + 0, vdivq_f32(aa, vaddq_f32(v1, q35_vexpq_f32_fast(vnegq_f32(aa)))));
-                vst1q_f32(ot + i + 4, vdivq_f32(ab, vaddq_f32(v1, q35_vexpq_f32_fast(vnegq_f32(ab)))));
+        for (int cb0 = c0; cb0 < c1; cb0 += 64) {
+            const int nc = std::min(64, c1 - cb0);
+            for (int i = 0; i < nc; ++i) {
+                const int c = cb0 + i;
+                s0[i] = conv_state[0 * conv_dim + c];
+                s1[i] = conv_state[1 * conv_dim + c];
+                s2[i] = conv_state[2 * conv_dim + c];
+                w0[i] = w[c * 4 + 0];
+                w1[i] = w[c * 4 + 1];
+                w2[i] = w[c * 4 + 2];
+                w3[i] = w[c * 4 + 3];
             }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            const float32x4_t v1 = vdupq_n_f32(1.0f);
 #endif
-            for (; i < nc; ++i) {
-                const float xv  = xt[i];
-                const float acc = s0[i] * w0[i] + s1[i] * w1[i] + s2[i] * w2[i] + xv * w3[i];
-                ot[i] = acc / (1.0f + std::exp(-acc));
-                s0[i] = s1[i]; s1[i] = s2[i]; s2[i] = xv;
+            for (int t = 0; t < T; ++t) {
+                const float * xt = x   + static_cast<size_t>(t) * conv_dim + cb0;
+                float *       ot = out + static_cast<size_t>(t) * conv_dim + cb0;
+                int i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                for (; i + 8 <= nc; i += 8) {
+                    const float32x4_t vs0a = vld1q_f32(s0 + i + 0), vs0b = vld1q_f32(s0 + i + 4);
+                    const float32x4_t vs1a = vld1q_f32(s1 + i + 0), vs1b = vld1q_f32(s1 + i + 4);
+                    const float32x4_t vs2a = vld1q_f32(s2 + i + 0), vs2b = vld1q_f32(s2 + i + 4);
+                    const float32x4_t vxa  = vld1q_f32(xt + i + 0), vxb  = vld1q_f32(xt + i + 4);
+                    float32x4_t aa = vmulq_f32(vs0a, vld1q_f32(w0 + i + 0));
+                    float32x4_t ab = vmulq_f32(vs0b, vld1q_f32(w0 + i + 4));
+                    aa = vfmaq_f32(aa, vs1a, vld1q_f32(w1 + i + 0));
+                    ab = vfmaq_f32(ab, vs1b, vld1q_f32(w1 + i + 4));
+                    aa = vfmaq_f32(aa, vs2a, vld1q_f32(w2 + i + 0));
+                    ab = vfmaq_f32(ab, vs2b, vld1q_f32(w2 + i + 4));
+                    aa = vfmaq_f32(aa, vxa,  vld1q_f32(w3 + i + 0));
+                    ab = vfmaq_f32(ab, vxb,  vld1q_f32(w3 + i + 4));
+                    vst1q_f32(s0 + i + 0, vs1a); vst1q_f32(s0 + i + 4, vs1b);
+                    vst1q_f32(s1 + i + 0, vs2a); vst1q_f32(s1 + i + 4, vs2b);
+                    vst1q_f32(s2 + i + 0, vxa);  vst1q_f32(s2 + i + 4, vxb);
+                    vst1q_f32(ot + i + 0, vdivq_f32(aa, vaddq_f32(v1, q35_vexpq_f32_fast(vnegq_f32(aa)))));
+                    vst1q_f32(ot + i + 4, vdivq_f32(ab, vaddq_f32(v1, q35_vexpq_f32_fast(vnegq_f32(ab)))));
+                }
+#endif
+                for (; i < nc; ++i) {
+                    const float xv  = xt[i];
+                    const float acc = s0[i] * w0[i] + s1[i] * w1[i] + s2[i] * w2[i] + xv * w3[i];
+                    ot[i] = acc / (1.0f + std::exp(-acc));
+                    s0[i] = s1[i]; s1[i] = s2[i]; s2[i] = xv;
+                }
             }
-        }
-        for (int i = 0; i < nc; ++i) {
-            const int c = c0 + i;
-            conv_state[0 * conv_dim + c] = s0[i];
-            conv_state[1 * conv_dim + c] = s1[i];
-            conv_state[2 * conv_dim + c] = s2[i];
+            for (int i = 0; i < nc; ++i) {
+                const int c = cb0 + i;
+                conv_state[0 * conv_dim + c] = s0[i];
+                conv_state[1 * conv_dim + c] = s1[i];
+                conv_state[2 * conv_dim + c] = s2[i];
+            }
         }
     });
 
@@ -564,13 +572,13 @@ void q35_k_norm_rope(
 
 void q35_kv_write(
     ThreadPool & pool,
-    const float * k, const float * v, void * k_cache, void * v_cache, bool kv_q8_0,
+    const float * k, const float * v, void * k_cache, void * v_cache, KvCacheType kv_type,
     const int32_t * pos, int T, int n_kv, int head_dim) {
 
     const int nb = head_dim >> 5;
-    const size_t stride = q35_kv_head_stride_bytes(head_dim, kv_q8_0);
+    const size_t stride = q35_kv_head_stride_bytes(head_dim, kv_type);
     auto work = [&](int t0, int t1, int) {
-        if (kv_q8_0) {
+        if (kv_type == KvCacheType::Q8_0) {
             auto * kb = static_cast<uint8_t *>(k_cache);
             auto * vb = static_cast<uint8_t *>(v_cache);
             alignas(32) CpuActQ8_0 tmp[16];
@@ -595,6 +603,20 @@ void q35_kv_write(
                         std::memcpy(vd_base + b * 32, tmp[b].qs, 32);
                         vd_sc[b] = f32_to_f16(tmp[b].d);
                     }
+                }
+            }
+        } else if (kv_type == KvCacheType::Q4_0) {
+            auto * kb = static_cast<uint8_t *>(k_cache);
+            auto * vb = static_cast<uint8_t *>(v_cache);
+            for (int t = t0; t < t1; ++t) {
+                const int slot = pos[t];
+                for (int h = 0; h < n_kv; ++h) {
+                    const size_t src_off = (static_cast<size_t>(t) * n_kv + h) * head_dim;
+                    const size_t h_idx   = static_cast<size_t>(slot) * n_kv + h;
+                    uint8_t * kd_base = kb + h_idx * stride;
+                    uint8_t * vd_base = vb + h_idx * stride;
+                    quantize_row_q4_0_soa(k + src_off, kd_base, reinterpret_cast<uint16_t *>(kd_base + (head_dim >> 1)), head_dim);
+                    quantize_row_q4_0_soa(v + src_off, vd_base, reinterpret_cast<uint16_t *>(vd_base + (head_dim >> 1)), head_dim);
                 }
             }
         } else {
@@ -658,58 +680,15 @@ CpuTensor Qwen35CpuModel::bind_tensor(const std::string & name, bool required) c
 
 void Qwen35CpuModel::load(const std::string & gguf_path,
                           int max_ctx,
-                          bool kv_q8_0,
+                          KvCacheType kv_type,
                           int n_threads) {
     const auto t0 = std::chrono::steady_clock::now();
     pool_.init(n_threads);
     print_cpu_caps(pool_.num_threads());
 
-    sg_ = ShardedGguf::open(gguf_path);
-    const std::string arch = sg_.get_str("general.architecture");
-    if (arch != "qwen35" && arch != "qwen35moe") {
-        throw std::runtime_error("Expected qwen35 or qwen35moe GGUF, got: " + arch);
-    }
-    const std::string pfx = arch + ".";
-
-    cfg_.is_dense             = (arch == "qwen35");
-    cfg_.n_blocks             = static_cast<int>(sg_.get_u64(pfx + "block_count", cfg_.is_dense ? 32 : 41));
-    cfg_.n_nextn              = static_cast<int>(sg_.get_u64(pfx + "nextn_predict_layers", 0));
-    cfg_.n_layers             = cfg_.n_blocks - cfg_.n_nextn;
-    cfg_.n_embd               = static_cast<int>(sg_.get_u64(pfx + "embedding_length", 2048));
-    cfg_.n_head               = static_cast<int>(sg_.get_u64(pfx + "attention.head_count", 16));
-    cfg_.n_head_kv            = static_cast<int>(sg_.get_u64(pfx + "attention.head_count_kv", 2));
-    cfg_.head_dim             = static_cast<int>(sg_.get_u64(pfx + "attention.key_length", 256));
-    cfg_.rope_dim             = static_cast<int>(sg_.get_u64(pfx + "rope.dimension_count", 64));
-    cfg_.rope_freq_base       = static_cast<float>(sg_.get_f64(pfx + "rope.freq_base", 10000000.0));
-    cfg_.rms_eps              = static_cast<float>(sg_.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-6));
-    cfg_.ssm_d_conv           = static_cast<int>(sg_.get_u64(pfx + "ssm.conv_kernel", 4));
-    cfg_.ssm_d_state          = static_cast<int>(sg_.get_u64(pfx + "ssm.state_size", 128));
-    cfg_.ssm_n_group          = static_cast<int>(sg_.get_u64(pfx + "ssm.group_count", 16));
-    cfg_.ssm_dt_rank          = static_cast<int>(sg_.get_u64(pfx + "ssm.time_step_rank", 32));
-    cfg_.ssm_d_inner          = static_cast<int>(sg_.get_u64(pfx + "ssm.inner_size", 4096));
-    cfg_.full_attn_interval   = static_cast<int>(sg_.get_u64(pfx + "full_attention_interval", 4));
-    if (cfg_.is_dense) {
-        cfg_.n_ff                 = static_cast<int>(sg_.get_u64(pfx + "feed_forward_length", 12288));
-        cfg_.n_expert             = 0;
-        cfg_.n_expert_used        = 0;
-        cfg_.n_ff_exp             = 0;
-        cfg_.n_ff_shexp           = 0;
-        cfg_.expert_weights_scale = 1.0f;
-    } else {
-        cfg_.n_ff                 = 0;
-        cfg_.n_expert             = static_cast<int>(sg_.get_u64(pfx + "expert_count", 256));
-        cfg_.n_expert_used        = static_cast<int>(sg_.get_u64(pfx + "expert_used_count", 8));
-        cfg_.n_ff_exp             = static_cast<int>(sg_.get_u64(pfx + "expert_feed_forward_length", 512));
-        cfg_.n_ff_shexp           = static_cast<int>(sg_.get_u64(pfx + "expert_shared_feed_forward_length", 512));
-        cfg_.expert_weights_scale = static_cast<float>(sg_.get_f64(pfx + "expert_weights_scale", 1.0));
-    }
-    cfg_.max_ctx = max_ctx;
-    cfg_.kv_q8_0 = kv_q8_0;
-
-    cfg_.is_recr.resize(static_cast<size_t>(cfg_.n_layers));
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        cfg_.is_recr[il] = ((il + 1) % cfg_.full_attn_interval != 0);
-    }
+    sg_  = ShardedGguf::open(gguf_path);
+    cfg_ = parse_qwen35_config(sg_, max_ctx, kv_type);
+    const std::string & arch = cfg_.arch;
 
     tok_embd_    = bind_tensor("token_embd.weight");
     output_norm_ = bind_tensor("output_norm.weight");
@@ -729,7 +708,7 @@ void Qwen35CpuModel::load(const std::string & gguf_path,
 
     kv_cap_ = std::min(cfg_.max_ctx, 2048);
     const size_t kv_bytes = static_cast<size_t>(kv_cap_) * cfg_.n_head_kv *
-                            q35_kv_head_stride_bytes(cfg_.head_dim, cfg_.kv_q8_0);
+                            q35_kv_head_stride_bytes(cfg_.head_dim, cfg_.kv_type);
     size_t kv_total = 0;
     size_t gdn_total = 0;
 
@@ -790,7 +769,7 @@ void Qwen35CpuModel::load(const std::string & gguf_path,
                 cfg_.is_dense ? "dense" : "moe",
                 cfg_.n_layers, cfg_.n_embd, cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, cfg_.rope_dim,
                 cfg_.ssm_n_group, cfg_.ssm_dt_rank, cfg_.n_vocab, cfg_.max_ctx,
-                cfg_.kv_q8_0 ? "Q8_0" : "F16", kv_total / (1024.0 * 1024.0),
+                kv_cache_type_name(cfg_.kv_type), kv_total / (1024.0 * 1024.0),
                 gdn_total / (1024.0 * 1024.0),
                 static_cast<double>(sg_.total_bytes()) / (1024.0 * 1024.0 * 1024.0),
                 pool_.num_threads(), load_s);
@@ -836,7 +815,7 @@ void Qwen35CpuModel::ensure_kv_capacity(int needed_pos) {
         throw std::runtime_error("Qwen35CpuModel: position exceeds max_ctx");
     }
     const size_t new_bytes = static_cast<size_t>(new_cap) * cfg_.n_head_kv *
-                             q35_kv_head_stride_bytes(cfg_.head_dim, cfg_.kv_q8_0);
+                             q35_kv_head_stride_bytes(cfg_.head_dim, cfg_.kv_type);
     for (int il = 0; il < cfg_.n_layers; ++il) {
         if (!cfg_.is_recr[il]) {
             k_cache_[il].resize(new_bytes, 0);
@@ -896,69 +875,79 @@ void Qwen35CpuModel::run_forward(const int32_t * tokens, const int32_t * positio
     for (int t = 0; t < T; ++t) max_p = std::max(max_p, positions[t]);
     ensure_kv_capacity(max_p);
 
-    const int   H          = cfg_.n_embd;
-    const int   d_q        = cfg_.n_head * cfg_.head_dim;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
-    const float gdn_scale  = 1.0f / std::sqrt(static_cast<float>(cfg_.ssm_d_state));
+    const int H   = cfg_.n_embd;
+    const int d_q = cfg_.n_head * cfg_.head_dim;
 
     embedding_lookup(tok_embd_, tokens, cur_.data(), H, T);
 
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        const auto & L = layers_[il];
+    struct CpuOps {
+        Qwen35CpuModel & self;
+        const int32_t *  positions;
+        int              H;
+        int              d_q;
 
-        rmsnorm(cur_.data(), static_cast<const float *>(L.attn_norm.ptr), x_norm_.data(), H, T, cfg_.rms_eps);
-
-        if (L.is_recr) {
-            const LinearSpec specs[4] = {
-                {&L.wqkv,      qkv_raw_.data()},
-                {&L.wqkv_gate, z_buf_.data()},
-                {&L.ssm_alpha, alpha_buf_.data()},
-                {&L.ssm_beta,  beta_buf_.data()},
-            };
-            linear_multi(pool_, specs, 4, x_norm_.data(), nullptr, nullptr, T);
-            q35_gdn_gate_beta(alpha_buf_.data(),
-                              static_cast<const float *>(L.ssm_dt.ptr),
-                              static_cast<const float *>(L.ssm_a.ptr),
-                              beta_buf_.data(), T, cfg_.ssm_dt_rank);
-            q35_conv1d_silu_l2(pool_, qkv_raw_.data(), static_cast<const float *>(L.ssm_conv1d.ptr),
-                               gdn_conv_[il].data(), qkv_conv_.data(),
-                               T, cfg_.ssm_n_group, cfg_.ssm_dt_rank, cfg_.ssm_d_state, cfg_.rms_eps);
-            q35_gdn_recurrence(pool_, qkv_conv_.data(), alpha_buf_.data(), beta_buf_.data(),
-                               gdn_state_[il].data(), gdn_out_.data(),
-                               T, cfg_.ssm_n_group, cfg_.ssm_dt_rank, cfg_.ssm_d_state, gdn_scale);
-            q35_rms_norm_silu_gate(pool_, gdn_out_.data(), static_cast<const float *>(L.ssm_norm.ptr),
-                                   z_buf_.data(), T, cfg_.ssm_dt_rank, cfg_.ssm_d_state, cfg_.rms_eps);
-            linear(pool_, L.ssm_out, gdn_out_.data(), nullptr, nullptr, sub_out_.data(), T);
-        } else {
-            const LinearSpec specs[3] = {
-                {&L.wq, q_full_.data()},
-                {&L.wk, k_buf_.data()},
-                {&L.wv, v_buf_.data()},
-            };
-            linear_multi(pool_, specs, 3, x_norm_.data(), nullptr, nullptr, T);
-            q35_qgate_split_norm_rope(pool_, q_full_.data(), static_cast<const float *>(L.attn_q_norm.ptr),
-                                      positions, q_buf_.data(), gate_buf_.data(),
-                                      T, cfg_.n_head, cfg_.head_dim, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base);
-            q35_k_norm_rope(pool_, k_buf_.data(), static_cast<const float *>(L.attn_k_norm.ptr),
-                            positions, T, cfg_.n_head_kv, cfg_.head_dim, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base);
-            q35_kv_write(pool_, k_buf_.data(), v_buf_.data(), k_cache_[il].data(), v_cache_[il].data(),
-                         cfg_.kv_q8_0, positions, T, cfg_.n_head_kv, cfg_.head_dim);
-
-            // Scale Q by 1/sqrt(head_dim) and reuse vectorized gemma4_gqa_attn (exact same KV cache layout!)
-            scale_inplace(q_buf_.data(), static_cast<size_t>(T) * d_q, attn_scale);
-            gemma4_gqa_attn(pool_, q_buf_.data(), k_cache_[il].data(), v_cache_[il].data(),
-                            cfg_.kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16,
-                            positions, attn_out_.data(),
-                            T, cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, kv_cap_, 0);
-            q35_sigmoid_gate_mul(pool_, attn_out_.data(), gate_buf_.data(), static_cast<size_t>(T) * d_q);
-            linear(pool_, L.wo, attn_out_.data(), nullptr, nullptr, sub_out_.data(), T);
+        void attn_rmsnorm(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            rmsnorm(self.cur_.data(), static_cast<const float *>(L.attn_norm.ptr), self.x_norm_.data(), H, T_cur, self.cfg_.rms_eps);
         }
 
-        add_rmsnorm(cur_.data(), sub_out_.data(), static_cast<const float *>(L.post_attn_norm.ptr),
-                    x_norm_.data(), H, T, cfg_.rms_eps);
+        void gdn_branch(int il, int T_cur, float gdn_scale) const {
+            const auto & L = self.layers_[il];
+            const LinearSpec specs[4] = {
+                {&L.wqkv,      self.qkv_raw_.data()},
+                {&L.wqkv_gate, self.z_buf_.data()},
+                {&L.ssm_alpha, self.alpha_buf_.data()},
+                {&L.ssm_beta,  self.beta_buf_.data()},
+            };
+            linear_multi(self.pool_, specs, 4, self.x_norm_.data(), nullptr, nullptr, T_cur);
+            q35_gdn_gate_beta(self.alpha_buf_.data(),
+                              static_cast<const float *>(L.ssm_dt.ptr),
+                              static_cast<const float *>(L.ssm_a.ptr),
+                              self.beta_buf_.data(), T_cur, self.cfg_.ssm_dt_rank);
+            q35_conv1d_silu_l2(self.pool_, self.qkv_raw_.data(), static_cast<const float *>(L.ssm_conv1d.ptr),
+                               self.gdn_conv_[il].data(), self.qkv_conv_.data(),
+                               T_cur, self.cfg_.ssm_n_group, self.cfg_.ssm_dt_rank, self.cfg_.ssm_d_state, self.cfg_.rms_eps);
+            q35_gdn_recurrence(self.pool_, self.qkv_conv_.data(), self.alpha_buf_.data(), self.beta_buf_.data(),
+                               self.gdn_state_[il].data(), self.gdn_out_.data(),
+                               T_cur, self.cfg_.ssm_n_group, self.cfg_.ssm_dt_rank, self.cfg_.ssm_d_state, gdn_scale);
+            q35_rms_norm_silu_gate(self.pool_, self.gdn_out_.data(), static_cast<const float *>(L.ssm_norm.ptr),
+                                   self.z_buf_.data(), T_cur, self.cfg_.ssm_dt_rank, self.cfg_.ssm_d_state, self.cfg_.rms_eps);
+            linear(self.pool_, L.ssm_out, self.gdn_out_.data(), nullptr, nullptr, self.sub_out_.data(), T_cur);
+        }
 
-        if (cfg_.is_dense) {
-            if (T == 1 && (cfg_.n_ff % 256) == 0) {
+        void gqa_branch(int il, int T_cur, float attn_scale) const {
+            const auto & L = self.layers_[il];
+            const LinearSpec specs[3] = {
+                {&L.wq, self.q_full_.data()},
+                {&L.wk, self.k_buf_.data()},
+                {&L.wv, self.v_buf_.data()},
+            };
+            linear_multi(self.pool_, specs, 3, self.x_norm_.data(), nullptr, nullptr, T_cur);
+            q35_qgate_split_norm_rope(self.pool_, self.q_full_.data(), static_cast<const float *>(L.attn_q_norm.ptr),
+                                      positions, self.q_buf_.data(), self.gate_buf_.data(),
+                                      T_cur, self.cfg_.n_head, self.cfg_.head_dim, self.cfg_.rope_dim, self.cfg_.rms_eps, self.cfg_.rope_freq_base);
+            q35_k_norm_rope(self.pool_, self.k_buf_.data(), static_cast<const float *>(L.attn_k_norm.ptr),
+                            positions, T_cur, self.cfg_.n_head_kv, self.cfg_.head_dim, self.cfg_.rope_dim, self.cfg_.rms_eps, self.cfg_.rope_freq_base);
+            q35_kv_write(self.pool_, self.k_buf_.data(), self.v_buf_.data(), self.k_cache_[il].data(), self.v_cache_[il].data(),
+                         self.cfg_.kv_type, positions, T_cur, self.cfg_.n_head_kv, self.cfg_.head_dim);
+
+            scale_inplace(self.q_buf_.data(), static_cast<size_t>(T_cur) * d_q, attn_scale);
+            gemma4_gqa_attn(self.pool_, self.q_buf_.data(), self.k_cache_[il].data(), self.v_cache_[il].data(),
+                            self.cfg_.kv_type, positions, self.attn_out_.data(),
+                            T_cur, self.cfg_.n_head, self.cfg_.n_head_kv, self.cfg_.head_dim, self.kv_cap_, 0);
+            q35_sigmoid_gate_mul(self.pool_, self.attn_out_.data(), self.gate_buf_.data(), static_cast<size_t>(T_cur) * d_q);
+            linear(self.pool_, L.wo, self.attn_out_.data(), nullptr, nullptr, self.sub_out_.data(), T_cur);
+        }
+
+        void add_rmsnorm_post_attn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            add_rmsnorm(self.cur_.data(), self.sub_out_.data(), static_cast<const float *>(L.post_attn_norm.ptr),
+                        self.x_norm_.data(), H, T_cur, self.cfg_.rms_eps);
+        }
+
+        void dense_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            if (T_cur == 1 && (self.cfg_.n_ff % 256) == 0) {
                 auto dt_q8  = [](DType dt) { return dt == DType::Q8_0 || dt == DType::Q5_0 || dt == DType::Q4_0 || dt == DType::IQ4_NL; };
                 auto dt_q8k = [](DType dt) {
                     return dt == DType::Q6_K || dt == DType::Q5_K || dt == DType::Q4_K ||
@@ -967,40 +956,51 @@ void Qwen35CpuModel::run_forward(const int32_t * tokens, const int32_t * positio
                 };
                 const bool need_q8  = dt_q8(L.ffn_gate.dtype)  || dt_q8(L.ffn_up.dtype);
                 const bool need_q8k = dt_q8k(L.ffn_gate.dtype) || dt_q8k(L.ffn_up.dtype);
-                if (need_q8)  quantize_row_q8_0(x_norm_.data(), x_q8_.data(),  H);
-                if (need_q8k) quantize_row_q8_k(x_norm_.data(), x_q8k_.data(), H);
-                dense_ffn_swiglu_t1(pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
-                                    x_norm_.data(),
-                                    need_q8 ? x_q8_.data() : nullptr,
-                                    need_q8k ? x_q8k_.data() : nullptr,
-                                    sub_out_.data());
+                if (need_q8)  quantize_row_q8_0(self.x_norm_.data(), self.x_q8_.data(),  H);
+                if (need_q8k) quantize_row_q8_k(self.x_norm_.data(), self.x_q8k_.data(), H);
+                dense_ffn_swiglu_t1(self.pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                    self.x_norm_.data(),
+                                    need_q8 ? self.x_q8_.data() : nullptr,
+                                    need_q8k ? self.x_q8k_.data() : nullptr,
+                                    self.sub_out_.data());
             } else {
-                const LinearSpec specs[2] = {{&L.ffn_gate, ffn_g_.data()}, {&L.ffn_up, ffn_u_.data()}};
-                linear_multi(pool_, specs, 2, x_norm_.data(), nullptr, nullptr, T);
-                silu_mul_mt(pool_, ffn_g_.data(), ffn_u_.data(), ffn_g_.data(), static_cast<size_t>(T) * cfg_.n_ff);
-                linear(pool_, L.ffn_down, ffn_g_.data(), nullptr, nullptr, sub_out_.data(), T);
+                const LinearSpec specs[2] = {{&L.ffn_gate, self.ffn_g_.data()}, {&L.ffn_up, self.ffn_u_.data()}};
+                linear_multi(self.pool_, specs, 2, self.x_norm_.data(), nullptr, nullptr, T_cur);
+                silu_mul_mt(self.pool_, self.ffn_g_.data(), self.ffn_u_.data(), self.ffn_g_.data(), static_cast<size_t>(T_cur) * self.cfg_.n_ff);
+                linear(self.pool_, L.ffn_down, self.ffn_g_.data(), nullptr, nullptr, self.sub_out_.data(), T_cur);
             }
-        } else {
-            // MoE: softmax top-k routed experts + sigmoid-gated shared expert via fused expert-grouped moe_ffn_with_shared!
-            const LinearSpec rtr_specs[2] = {
-                {&L.ffn_gate_inp,       router_logits_.data()},
-                {&L.ffn_gate_inp_shexp, shexp_gate_.data()},
-            };
-            linear_multi(pool_, rtr_specs, 2, x_norm_.data(), nullptr, nullptr, T);
-            moe_route_softmax(router_logits_.data(), top_ids_.data(), top_w_.data(),
-                              T, cfg_.n_expert, cfg_.n_expert_used, true, cfg_.expert_weights_scale);
-            moe_ffn_with_shared(pool_,
-                                L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
-                                L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
-                                x_norm_.data(), nullptr, nullptr,
-                                top_ids_.data(), top_w_.data(),
-                                sub_out_.data(),
-                                T, cfg_.n_expert_used, 0.0f, 0.0f,
-                                shexp_gate_.data());
         }
 
-        add_inplace(cur_.data(), sub_out_.data(), static_cast<size_t>(T) * H);
-    }
+        void moe_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            const LinearSpec rtr_specs[2] = {
+                {&L.ffn_gate_inp,       self.router_logits_.data()},
+                {&L.ffn_gate_inp_shexp, self.shexp_gate_.data()},
+            };
+            linear_multi(self.pool_, rtr_specs, 2, self.x_norm_.data(), nullptr, nullptr, T_cur);
+            moe_route_softmax(self.router_logits_.data(), self.top_ids_.data(), self.top_w_.data(),
+                              T_cur, self.cfg_.n_expert, self.cfg_.n_expert_used, true, self.cfg_.expert_weights_scale);
+            moe_ffn_with_shared(self.pool_,
+                                L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
+                                L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
+                                self.x_norm_.data(), nullptr, nullptr,
+                                self.top_ids_.data(), self.top_w_.data(),
+                                self.sub_out_.data(),
+                                T_cur, self.cfg_.n_expert_used, 0.0f, 0.0f,
+                                self.shexp_gate_.data());
+        }
+
+        void add_residual(int /*il*/, int T_cur) const {
+            add_inplace(self.cur_.data(), self.sub_out_.data(), static_cast<size_t>(T_cur) * H);
+        }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) const {
+            hook->on_post_layer(il, -1, self.cur_.data(), T_cur, H, 1, nullptr);
+        }
+    };
+
+    CpuOps ops{*this, positions, H, d_q};
+    run_qwen35_layers(ops, cfg_, hook_, 0, cfg_.n_layers, T);
 
     const float * last_h = cur_.data() + static_cast<size_t>(T - 1) * H;
     rmsnorm(last_h, static_cast<const float *>(output_norm_.ptr), x_norm_.data(), H, 1, cfg_.rms_eps);

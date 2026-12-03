@@ -692,6 +692,312 @@ __global__ void raon_rda_gate_beta_vscale_kernel(
     }
 }
 
+// Precomputed-chart RaonMHC pre + aggregate + RMSNorm (Raon-1-nano: hc_chart[304] = K[16,17] | r[16] | c0[16]).
+// `mixes` already equals (W_fn @ flat_stream) / rms(flat_stream) from launch_hc_flat_rmsnorm_mix.
+__global__ void raon_mhc_pre_chart_rmsnorm_kernel(
+    const float * __restrict__ stream,
+    const float * __restrict__ mixes_norm,
+    const float * __restrict__ hc_base,
+    const float * __restrict__ hc_chart,
+    const float * __restrict__ norm_w,
+    float *       __restrict__ post_out,
+    float *       __restrict__ comb_out,
+    float *       __restrict__ x_norm_out,
+    int n_embd, float post_factor, float rms_eps) {
+
+    const int t = blockIdx.x;
+    __shared__ float s_pre[4];
+    __shared__ float s_red[8];
+
+    if (threadIdx.x == 0) {
+        const float * mn = mixes_norm + static_cast<size_t>(t) * 17;
+        float mixes[17];
+        #pragma unroll
+        for (int i = 0; i < 17; ++i) mixes[i] = mn[i] + hc_base[i];
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_pre[i] = raon_sigmoidf(mixes[i]);
+            post_out[static_cast<size_t>(t) * 4 + i] = post_factor * raon_sigmoidf(mixes[4 + i]);
+        }
+
+        const float * K  = hc_chart;
+        const float * r  = hc_chart + 16 * 17;
+        const float * c0 = hc_chart + 16 * 17 + 16;
+
+        float e[16];
+        float max_er = -1e30f;
+        for (int k = 0; k < 16; ++k) {
+            const float * rk = K + k * 17;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int m = 8; m < 17; ++m) acc += rk[m] * mixes[m];
+            e[k] = acc;
+            max_er = fmaxf(max_er, acc * r[k]);
+        }
+        const float inv_rho = 1.0f / (1.0f + fmaxf(0.0f, max_er));
+        float * comb = comb_out + static_cast<size_t>(t) * 16;
+        for (int k = 0; k < 16; ++k) comb[k] = c0[k] + e[k] * inv_rho;
+    }
+    __syncthreads();
+
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const int n4 = n_embd >> 2;
+    const float4 * r0 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 0) * n_embd);
+    const float4 * r1 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 1) * n_embd);
+    const float4 * r2 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 2) * n_embd);
+    const float4 * r3 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 3) * n_embd);
+    const float4 * nw = norm_w ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
+    float4 * yo       = reinterpret_cast<float4 *>(x_norm_out + static_cast<size_t>(t) * n_embd);
+
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 a0 = r0[i], a1 = r1[i], a2 = r2[i], a3 = r3[i];
+        float4 v;
+        v.x = p0 * a0.x + p1 * a1.x + p2 * a2.x + p3 * a3.x;
+        v.y = p0 * a0.y + p1 * a1.y + p2 * a2.y + p3 * a3.y;
+        v.z = p0 * a0.z + p1 * a1.z + p2 * a2.z + p3 * a3.z;
+        v.w = p0 * a0.w + p1 * a1.w + p2 * a2.w + p3 * a3.w;
+        yo[i] = v;
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    ss = raon_warp_sum(ss);
+    if (lane == 0) s_red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_red[lane] : 0.0f;
+        tot = raon_warp_sum(tot);
+        if (lane == 0) s_red[0] = rsqrtf(tot / static_cast<float>(n_embd) + rms_eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = s_red[0];
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        float4 v = yo[i];
+        if (nw) {
+            const float4 w = __ldg(&nw[i]);
+            v.x *= inv_rms * w.x; v.y *= inv_rms * w.y;
+            v.z *= inv_rms * w.z; v.w *= inv_rms * w.w;
+        } else {
+            v.x *= inv_rms; v.y *= inv_rms; v.z *= inv_rms; v.w *= inv_rms;
+        }
+        yo[i] = v;
+    }
+}
+
+__global__ void raon_rda_deinterleave_qkvg_kernel(
+    const float * __restrict__ qkvg,
+    const float * __restrict__ fab,
+    float *       __restrict__ q,
+    float *       __restrict__ k,
+    float *       __restrict__ v,
+    float *       __restrict__ gate,
+    float *       __restrict__ fa,
+    int d_inner, int decay_rank, int fab_dim) {
+
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < d_inner) {
+        const float * r4 = qkvg + static_cast<size_t>(t) * 4 * d_inner;
+        const size_t dst = static_cast<size_t>(t) * d_inner + i;
+        q[dst]    = r4[0 * d_inner + i];
+        k[dst]    = r4[1 * d_inner + i];
+        v[dst]    = r4[2 * d_inner + i];
+        gate[dst] = r4[3 * d_inner + i];
+    }
+    if (i < decay_rank) {
+        fa[static_cast<size_t>(t) * decay_rank + i] = fab[static_cast<size_t>(t) * fab_dim + i];
+    }
+}
+
+__global__ void raon_rda_packed_gate_beta_vscale_kernel(
+    float *       __restrict__ decay,
+    const float * __restrict__ dt_bias,
+    const float * __restrict__ fab,
+    float *       __restrict__ beta,
+    float *       __restrict__ v,
+    float gate_lower_bound, int n_heads, int head_dim, int decay_rank) {
+
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    if (d >= head_dim) return;
+
+    const size_t th  = static_cast<size_t>(t) * n_heads + h;
+    const size_t idx = th * head_dim + d;
+
+    decay[idx] = gate_lower_bound * raon_sigmoidf(decay[idx] + dt_bias[h * head_dim + d]);
+
+    const int fab_dim = decay_rank + 2 * n_heads;
+    const float * fb  = fab + static_cast<size_t>(t) * fab_dim;
+    const float b_raw  = fb[decay_rank + h];
+    const float bw_raw = fb[decay_rank + n_heads + h];
+    const float ratio  = expf(raon_logsigmoidf(bw_raw) - raon_logsigmoidf(b_raw));
+    v[idx] *= ratio;
+    if (d == 0) beta[th] = raon_sigmoidf(b_raw);
+}
+
+__global__ void raon_fused_swiglu_kernel(
+    const float * __restrict__ gu,
+    float *       __restrict__ out,
+    int T, int n_ff, float situ_beta, float situ_linear_beta) {
+
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t tot = static_cast<int64_t>(T) * n_ff;
+    if (idx >= tot) return;
+    const int t = static_cast<int>(idx / n_ff);
+    const int j = static_cast<int>(idx % n_ff);
+    const float * row = gu + static_cast<size_t>(t) * 2 * n_ff;
+    const float g = row[j];
+    const float u = row[n_ff + j];
+    out[idx] = (situ_beta > 0.0f)
+        ? raon_situ_act(g, u, situ_beta, situ_linear_beta)
+        : (g * raon_sigmoidf(g) * u);
+}
+
+__global__ void raon_ple_sum_streams_kernel(
+    const float * __restrict__ stream,
+    float *       __restrict__ sum_out,
+    int n_embd) {
+
+    const int t  = blockIdx.y;
+    const int i  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = n_embd >> 2;
+    if (i >= n4) return;
+    const float4 v0 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 0) * n_embd)[i];
+    const float4 v1 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 1) * n_embd)[i];
+    const float4 v2 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 2) * n_embd)[i];
+    const float4 v3 = reinterpret_cast<const float4 *>(stream + (static_cast<size_t>(t) * 4 + 3) * n_embd)[i];
+    reinterpret_cast<float4 *>(sum_out + static_cast<size_t>(t) * n_embd)[i] = make_float4(
+        v0.x + v1.x + v2.x + v3.x,
+        v0.y + v1.y + v2.y + v3.y,
+        v0.z + v1.z + v2.z + v3.z,
+        v0.w + v1.w + v2.w + v3.w);
+}
+
+__global__ void raon_ple_norm_add_all_streams_kernel(
+    float *       __restrict__ stream,
+    const float * __restrict__ sub,
+    const float * __restrict__ norm_w,
+    int n_embd, float rms_eps) {
+
+    const int t  = blockIdx.x;
+    const int n4 = n_embd >> 2;
+    const float4 * sr = reinterpret_cast<const float4 *>(sub + static_cast<size_t>(t) * n_embd);
+    const float4 * nw = norm_w ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
+
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = sr[i];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    __shared__ float s_red[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    ss = raon_warp_sum(ss);
+    if (lane == 0) s_red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_red[lane] : 0.0f;
+        tot = raon_warp_sum(tot);
+        if (lane == 0) s_red[0] = rsqrtf(tot / static_cast<float>(n_embd) + rms_eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_red[0];
+
+    float4 * o0 = reinterpret_cast<float4 *>(stream + (static_cast<size_t>(t) * 4 + 0) * n_embd);
+    float4 * o1 = reinterpret_cast<float4 *>(stream + (static_cast<size_t>(t) * 4 + 1) * n_embd);
+    float4 * o2 = reinterpret_cast<float4 *>(stream + (static_cast<size_t>(t) * 4 + 2) * n_embd);
+    float4 * o3 = reinterpret_cast<float4 *>(stream + (static_cast<size_t>(t) * 4 + 3) * n_embd);
+
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        float4 v = sr[i];
+        if (nw) {
+            const float4 w = __ldg(&nw[i]);
+            v.x *= inv_rms * w.x; v.y *= inv_rms * w.y;
+            v.z *= inv_rms * w.z; v.w *= inv_rms * w.w;
+        } else {
+            v.x *= inv_rms; v.y *= inv_rms; v.z *= inv_rms; v.w *= inv_rms;
+        }
+        auto add4 = [&](float4 * dst) {
+            float4 cur = dst[i];
+            cur.x += v.x; cur.y += v.y; cur.z += v.z; cur.w += v.w;
+            dst[i] = cur;
+        };
+        add4(o0); add4(o1); add4(o2); add4(o3);
+    }
+}
+
+// Generic CUDA-Graph-safe F16 expert MoE fallback (for non-IQ4_XS F16 Raon-1 MoE GGUFs & parity tests)
+__global__ void raon_moe_f16_gate_up_situ_kernel(
+    const __half *  __restrict__ w_gate,
+    const __half *  __restrict__ w_up,
+    const float *   __restrict__ x,
+    const int32_t * __restrict__ top_ids,
+    float *         __restrict__ hid,
+    int K, int ff, int k_used, float situ_beta, float situ_linear_beta) {
+
+    const int r = blockIdx.x * blockDim.y + threadIdx.y;
+    const int tk = blockIdx.y;
+    if (r >= ff) return;
+    const int t = tk / k_used;
+    const int e = top_ids[tk];
+    const int lane = threadIdx.x;
+
+    const __half * wg = w_gate + (static_cast<size_t>(e) * ff + r) * K;
+    const __half * wu = w_up   + (static_cast<size_t>(e) * ff + r) * K;
+    const float  * xt = x      + static_cast<size_t>(t) * K;
+
+    float ag = 0.0f, au = 0.0f;
+    for (int c = lane; c < K; c += 32) {
+        const float xv = xt[c];
+        ag += __half2float(wg[c]) * xv;
+        au += __half2float(wu[c]) * xv;
+    }
+    ag = raon_warp_sum(ag);
+    au = raon_warp_sum(au);
+    if (lane == 0) {
+        hid[static_cast<size_t>(tk) * ff + r] = (situ_beta > 0.0f)
+            ? raon_situ_act(ag, au, situ_beta, situ_linear_beta)
+            : (ag * raon_sigmoidf(ag) * au);
+    }
+}
+
+__global__ void raon_moe_f16_down_accum_kernel(
+    const __half *  __restrict__ w_down,
+    const float *   __restrict__ hid,
+    const int32_t * __restrict__ top_ids,
+    const float *   __restrict__ top_w,
+    float *         __restrict__ out,
+    int K, int ff, int k_used) {
+
+    const int r = blockIdx.x * blockDim.y + threadIdx.y;
+    const int t = blockIdx.y;
+    if (r >= K) return;
+    const int lane = threadIdx.x;
+
+    float total = 0.0f;
+    for (int s = 0; s < k_used; ++s) {
+        const int tk = t * k_used + s;
+        const int e  = top_ids[tk];
+        const float w = top_w[tk];
+        const __half * wd = w_down + (static_cast<size_t>(e) * K + r) * ff;
+        const float  * ht = hid    + static_cast<size_t>(tk) * ff;
+        float acc = 0.0f;
+        for (int c = lane; c < ff; c += 32) {
+            acc += __half2float(wd[c]) * ht[c];
+        }
+        acc = raon_warp_sum(acc);
+        if (lane == 0) total += w * acc;
+    }
+    if (lane == 0) {
+        out[static_cast<size_t>(t) * K + r] += total;
+    }
+}
+
 // ============================================================================
 // 3. NoPE Gated MLA Prep Kernels (No RoPE! Uses exact MlaKv576Q8Pos layout!)
 // ============================================================================
@@ -3198,6 +3504,17 @@ void launch_raon_mhc_post_steer_flat_mix(
     launch_hc_flat_rmsnorm_mix(d_out, hc_fn, d_mixes, n_embd * 4, n_out, n_tokens, rms_eps, stream);
 }
 
+void launch_raon_mhc_pre_chart_rmsnorm(
+    const float * d_stream, const float * d_mixes,
+    const float * d_hc_base, const float * d_hc_chart, const float * d_norm_w,
+    float * d_post_out, float * d_comb_out, float * d_x_norm_out,
+    int n_embd, int n_tokens, float post_factor, float rms_eps, cudaStream_t stream) {
+
+    raon_mhc_pre_chart_rmsnorm_kernel<<<n_tokens, 256, 0, stream>>>(
+        d_stream, d_mixes, d_hc_base, d_hc_chart, d_norm_w,
+        d_post_out, d_comb_out, d_x_norm_out, n_embd, post_factor, rms_eps);
+}
+
 void launch_raon_rda_gate_beta_vscale(
     float * d_decay, const float * d_dt_bias, const float * d_ssm_a,
     float * d_beta, const float * d_rda_delta, float * d_v,
@@ -3205,6 +3522,53 @@ void launch_raon_rda_gate_beta_vscale(
 
     raon_rda_gate_beta_vscale_kernel<<<dim3(n_heads, T), head_dim, 0, stream>>>(
         d_decay, d_dt_bias, d_ssm_a, d_beta, d_rda_delta, d_v, gate_lower_bound, n_heads, head_dim);
+}
+
+void launch_raon_rda_deinterleave_qkvg(
+    const float * d_qkvg, const float * d_fab,
+    float * d_q, float * d_k, float * d_v, float * d_gate, float * d_fa,
+    int T, int d_inner, int decay_rank, int fab_dim, cudaStream_t stream) {
+
+    const int n_max = (d_inner >= decay_rank) ? d_inner : decay_rank;
+    constexpr int threads = 256;
+    dim3 grid((n_max + threads - 1) / threads, T);
+    raon_rda_deinterleave_qkvg_kernel<<<grid, threads, 0, stream>>>(
+        d_qkvg, d_fab, d_q, d_k, d_v, d_gate, d_fa, d_inner, decay_rank, fab_dim);
+}
+
+void launch_raon_rda_packed_gate_beta_vscale(
+    float * d_decay, const float * d_dt_bias, const float * d_fab,
+    float * d_beta, float * d_v,
+    float gate_lower_bound, int T, int n_heads, int head_dim, int decay_rank, cudaStream_t stream) {
+
+    raon_rda_packed_gate_beta_vscale_kernel<<<dim3(n_heads, T), head_dim, 0, stream>>>(
+        d_decay, d_dt_bias, d_fab, d_beta, d_v, gate_lower_bound, n_heads, head_dim, decay_rank);
+}
+
+void launch_raon_fused_swiglu(
+    const float * d_gu, float * d_out,
+    int T, int n_ff, float situ_beta, float situ_linear_beta, cudaStream_t stream) {
+
+    const int64_t tot = static_cast<int64_t>(T) * n_ff;
+    raon_fused_swiglu_kernel<<<static_cast<int>((tot + 255) / 256), 256, 0, stream>>>(
+        d_gu, d_out, T, n_ff, situ_beta, situ_linear_beta);
+}
+
+void launch_raon_ple_sum_streams(
+    const float * d_stream, float * d_sum, int T, int n_embd, cudaStream_t stream) {
+
+    const int n4 = n_embd >> 2;
+    constexpr int threads = 128;
+    dim3 grid((n4 + threads - 1) / threads, T);
+    raon_ple_sum_streams_kernel<<<grid, threads, 0, stream>>>(d_stream, d_sum, n_embd);
+}
+
+void launch_raon_ple_norm_add_all_streams(
+    float * d_stream, const float * d_sub, const float * d_norm_w,
+    int T, int n_embd, float rms_eps, cudaStream_t stream) {
+
+    raon_ple_norm_add_all_streams_kernel<<<T, 256, 0, stream>>>(
+        d_stream, d_sub, d_norm_w, n_embd, rms_eps);
 }
 
 void launch_raon_mla_split_q(
@@ -3383,13 +3747,46 @@ void launch_raon_moe_ffn_with_shared(
     auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
     auto * base = static_cast<uint8_t *>(d_scratch);
 
-    if (gate_exps.dtype != DType::IQ4_XS || up_exps.dtype != DType::IQ4_XS) {
-        throw std::runtime_error("launch_raon_moe_ffn_with_shared: unsupported gate/up_exps dtype (expected IQ4_XS)");
-    }
     const bool dn_iq4nl = (down_exps.dtype == DType::IQ4_NL && down_exps.is_soa);
     const bool dn_q5_1  = (down_exps.dtype == DType::Q5_1);
-    if (!dn_iq4nl && !dn_q5_1) {
-        throw std::runtime_error("launch_raon_moe_ffn_with_shared: unsupported down_exps dtype (expected SoA IQ4_NL or Q5_1)");
+    const bool fast_iq4 = (gate_exps.dtype == DType::IQ4_XS && up_exps.dtype == DType::IQ4_XS && (dn_iq4nl || dn_q5_1));
+
+    if (!fast_iq4) {
+        if (gate_exps.dtype != DType::F16 || up_exps.dtype != DType::F16 || down_exps.dtype != DType::F16) {
+            throw std::runtime_error("launch_raon_moe_ffn_with_shared: unsupported expert dtype (expected IQ4_XS+IQ4_NL/Q5_1 or F16)");
+        }
+        // 1. Shared Expert
+        if (ff_sh > 0 && gate_shexp.valid() && up_shexp.valid() && down_shexp.valid()) {
+            const size_t shg_b = align256(static_cast<size_t>(T) * ff_sh * sizeof(float));
+            const size_t shu_b = shg_b;
+            auto * sh_g = reinterpret_cast<float *>(base);
+            auto * sh_u = reinterpret_cast<float *>(base + shg_b);
+            void * sh_rem = base + shg_b + shu_b;
+            const size_t sh_rem_b = scratch_bytes - shg_b - shu_b;
+            launch_linear(cublas, gate_shexp, d_x, sh_g, T, sh_rem, sh_rem_b, stream);
+            launch_linear(cublas, up_shexp,   d_x, sh_u, T, sh_rem, sh_rem_b, stream);
+            if (situ_beta > 0.0f) {
+                launch_raon_situ_mul(sh_g, sh_u, sh_g, static_cast<int64_t>(T) * ff_sh, situ_beta, situ_linear_beta, stream);
+            } else {
+                launch_silu_mul(sh_g, sh_u, sh_g, static_cast<int64_t>(T) * ff_sh, stream);
+            }
+            launch_linear(cublas, down_shexp, sh_g, d_out, T, sh_rem, sh_rem_b, stream);
+        } else {
+            cudaMemsetAsync(d_out, 0, static_cast<size_t>(T) * K * sizeof(float), stream);
+        }
+        // 2. Routed F16 experts (pure device kernels, 100% CUDA Graph safe)
+        const size_t hid_b = align256(static_cast<size_t>(T) * k_used * ff * sizeof(float));
+        if (hid_b > scratch_bytes) {
+            throw std::runtime_error("launch_raon_moe_ffn_with_shared(F16): scratch too small");
+        }
+        auto * d_hid = reinterpret_cast<float *>(base);
+        constexpr int wpb = 4;
+        raon_moe_f16_gate_up_situ_kernel<<<dim3((ff + wpb - 1) / wpb, T * k_used), dim3(32, wpb), 0, stream>>>(
+            static_cast<const __half *>(gate_exps.ptr), static_cast<const __half *>(up_exps.ptr),
+            d_x, d_top_ids, d_hid, K, ff, k_used, situ_beta, situ_linear_beta);
+        raon_moe_f16_down_accum_kernel<<<dim3((K + wpb - 1) / wpb, T), dim3(32, wpb), 0, stream>>>(
+            static_cast<const __half *>(down_exps.ptr), d_hid, d_top_ids, d_top_w, d_out, K, ff, k_used);
+        return;
     }
 
     // 1. Shared Expert (writes directly into d_out)

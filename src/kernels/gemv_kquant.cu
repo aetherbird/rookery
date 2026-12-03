@@ -96,6 +96,14 @@ struct BlockIQ4_XS {
 };
 static_assert(sizeof(BlockIQ4_XS) == 136, "BlockIQ4_XS size");
 
+struct BlockQ5_1_KQ {
+    uint16_t d;
+    uint16_t m;
+    uint8_t  qh[4];
+    uint8_t  qs[16];
+};
+static_assert(sizeof(BlockQ5_1_KQ) == 24, "BlockQ5_1_KQ size");
+
 // Branchless, ZERO-memory-lookup 4-byte conditional 2's-complement negation!
 // Expands 4 sign bits s4 (b3,b2,b1,b0) into 4 bytes (0x00 or 0x01) in 2 ALU ops:
 //   add4 = (s4 * 0x00204081u) & 0x01010101u
@@ -2802,6 +2810,179 @@ __global__ void moe_down_grouped_kquant_kernel(
     }
 }
 
+__device__ __forceinline__ float dot_q5_1_block_q8_1(
+    const BlockQ5_1_KQ & blk,
+    const BlockQ8_1_Act & xb) {
+    const uint2 hdr = __ldg(reinterpret_cast<const uint2 *>(&blk));
+    const float d   = half_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    const float m   = half_bits_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint32_t qh = hdr.y;
+    const uint32_t * qs32 = reinterpret_cast<const uint32_t *>(blk.qs);
+    const int * x32 = reinterpret_cast<const int *>(xb.qs);
+    int sumi = 0;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t q4  = __ldg(&qs32[g]);
+        const uint32_t hlo = (qh >> (g * 4)) & 0xFu;
+        const uint32_t hhi = (qh >> (16 + g * 4)) & 0xFu;
+        const uint32_t mlo = ((hlo * 0x00204081u) & 0x01010101u) << 4;
+        const uint32_t mhi = ((hhi * 0x00204081u) & 0x01010101u) << 4;
+        const int u0 = static_cast<int>((q4 & 0x0F0F0F0Fu) | mlo);
+        const int u1 = static_cast<int>(((q4 >> 4) & 0x0F0F0F0Fu) | mhi);
+        sumi = dp4a_s32(u0, x32[g],     sumi);
+        sumi = dp4a_s32(u1, x32[4 + g], sumi);
+    }
+    return (d * xb.d) * static_cast<float>(sumi) + m * xb.s_all;
+}
+
+__global__ void moe_down_q5_1_kernel(
+    const BlockQ5_1_KQ *  __restrict__ dn_exps,
+    const BlockQ8_1_Act * __restrict__ act_q8,
+    const int32_t *       __restrict__ top_ids,
+    const float *         __restrict__ top_w,
+    float *               __restrict__ out,
+    int n_embd, int ff, int k_used) {
+
+    extern __shared__ BlockQ8_1_Act s_buf[];
+    const int t        = blockIdx.y;
+    const int ff_blk   = ff >> 5;
+    const int exp_blks = k_used * ff_blk;
+    const int tid      = threadIdx.y * 32 + threadIdx.x;
+    const int nthr     = blockDim.y * 32;
+    const int lane     = threadIdx.x;
+    const int row      = blockIdx.x * blockDim.y + threadIdx.y;
+
+    const BlockQ8_1_Act * g_act = act_q8 + static_cast<size_t>(t) * exp_blks;
+    const int n_i4_e = (ff_blk * static_cast<int>(sizeof(BlockQ8_1_Act))) / 16;
+
+    float total = 0.0f;
+    for (int slot = 0; slot < k_used; ++slot) {
+        const int4 * in_e = reinterpret_cast<const int4 *>(g_act + slot * ff_blk);
+        int4 *       ou_e = reinterpret_cast<int4 *>(s_buf);
+        for (int i = tid; i < n_i4_e; i += nthr) ou_e[i] = in_e[i];
+        __syncthreads();
+
+        if (row < n_embd) {
+            const int   eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+            const float ew  = top_w  [static_cast<size_t>(t) * k_used + slot];
+            const BlockQ5_1_KQ * w_row = dn_exps + (static_cast<size_t>(eid) * n_embd + row) * ff_blk;
+            float acc = 0.0f;
+            for (int b = lane; b < ff_blk; b += 32) {
+                acc += dot_q5_1_block_q8_1(w_row[b], s_buf[b]);
+            }
+            total += ew * warp_sum(acc);
+        }
+        __syncthreads();
+    }
+
+    if (row < n_embd && lane == 0) out[static_cast<size_t>(t) * n_embd + row] = total;
+}
+
+template <int BT, int R_PER_WARP, bool USE_SLOTS>
+__global__ void moe_down_grouped_q5_1_kernel(
+    const BlockQ5_1_KQ *  __restrict__ dn_exps,
+    const BlockQ8_1_Act * __restrict__ act_q8,
+    const float *         __restrict__ top_w,
+    const int32_t *       __restrict__ exp_offsets,
+    const int32_t *       __restrict__ sorted_pairs,
+    float *               __restrict__ out,
+    int n_embd, int ff, int k_used) {
+
+    const int eid   = blockIdx.y;
+    const int start = exp_offsets[eid];
+    const int end   = exp_offsets[eid + 1];
+    if (start >= end) return;
+
+    extern __shared__ BlockQ8_1_Act s_a[];
+    __shared__ int32_t s_pairs[BT];
+
+    const int ff_blk   = ff >> 5;
+    const int tid      = threadIdx.y * 32 + threadIdx.x;
+    const int nthr     = blockDim.y * 32;
+    const int lane     = threadIdx.x;
+    const int row_base = blockIdx.x * (blockDim.y * R_PER_WARP) + threadIdx.y;
+    const int n_i4_tok = (ff_blk * static_cast<int>(sizeof(BlockQ8_1_Act))) / 16;
+
+    for (int base_i = start; base_i < end; base_i += BT) {
+        const int n_tile = (base_i + BT < end) ? BT : (end - base_i);
+        if (tid < n_tile) s_pairs[tid] = sorted_pairs[base_i + tid];
+        __syncthreads();
+
+        for (int j = 0; j < n_tile; ++j) {
+            const int pair = s_pairs[j];
+            const int tok  = pair >> 4;
+            const int slot = pair & 15;
+            const int4 * src = reinterpret_cast<const int4 *>(act_q8 + (static_cast<size_t>(tok) * k_used + slot) * ff_blk);
+            int4 *       dst = reinterpret_cast<int4 *>(s_a + j * ff_blk);
+            for (int i = tid; i < n_i4_tok; i += nthr) dst[i] = src[i];
+        }
+        __syncthreads();
+
+        for (int rr = 0; rr < R_PER_WARP; ++rr) {
+            const int row = row_base + rr * blockDim.y;
+            if (row >= n_embd) break;
+
+            const BlockQ5_1_KQ * w_row = dn_exps + (static_cast<size_t>(eid) * n_embd + row) * ff_blk;
+            float acc[BT];
+            #pragma unroll
+            for (int j = 0; j < BT; ++j) acc[j] = 0.0f;
+
+            for (int b = lane; b < ff_blk; b += 32) {
+                const BlockQ5_1_KQ & blk = w_row[b];
+                const uint2 hdr = __ldg(reinterpret_cast<const uint2 *>(&blk));
+                const float d   = half_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+                const float m   = half_bits_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+                const uint32_t qh = hdr.y;
+                const uint32_t * qs32 = reinterpret_cast<const uint32_t *>(blk.qs);
+                int u0[4], u1[4];
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t q4  = __ldg(&qs32[g]);
+                    const uint32_t hlo = (qh >> (g * 4)) & 0xFu;
+                    const uint32_t hhi = (qh >> (16 + g * 4)) & 0xFu;
+                    const uint32_t mlo = ((hlo * 0x00204081u) & 0x01010101u) << 4;
+                    const uint32_t mhi = ((hhi * 0x00204081u) & 0x01010101u) << 4;
+                    u0[g] = static_cast<int>((q4 & 0x0F0F0F0Fu) | mlo);
+                    u1[g] = static_cast<int>(((q4 >> 4) & 0x0F0F0F0Fu) | mhi);
+                }
+                #pragma unroll
+                for (int j = 0; j < BT; ++j) {
+                    if (j < n_tile) {
+                        const BlockQ8_1_Act & xb = s_a[j * ff_blk + b];
+                        const int * x32 = reinterpret_cast<const int *>(xb.qs);
+                        int sumi = 0;
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            sumi = dp4a_s32(u0[g], x32[g],     sumi);
+                            sumi = dp4a_s32(u1[g], x32[4 + g], sumi);
+                        }
+                        acc[j] += (d * xb.d) * static_cast<float>(sumi) + m * xb.s_all;
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int j = 0; j < BT; ++j) {
+                if (j < n_tile) {
+                    const float v = warp_sum(acc[j]);
+                    if (lane == 0) {
+                        const int pair = s_pairs[j];
+                        const int tok  = pair >> 4;
+                        const int slot = pair & 15;
+                        const float ew = top_w[static_cast<size_t>(tok) * k_used + slot];
+                        if constexpr (USE_SLOTS) {
+                            out[(static_cast<size_t>(tok) * k_used + slot) * n_embd + row] = ew * v;
+                        } else {
+                            atomicAdd(&out[static_cast<size_t>(tok) * n_embd + row], ew * v);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Decode ONE Q6_K SoA 256-elem block ONCE into 16 int32s + 4 float scales, then accumulate across BT tokens!
 template <int BT>
 __device__ __forceinline__ void dot_q6_k_soa_row_q8_1_multi(
@@ -4485,6 +4666,15 @@ void launch_moe_ffn_kquant_with_shared(
         else if (down_exps.dtype == DType::Q5_K)    run_dn_grp(std::integral_constant<DType, DType::Q5_K>{});
         else if (down_exps.dtype == DType::IQ2_S)   run_dn_grp(std::integral_constant<DType, DType::IQ2_S>{});
         else if (down_exps.dtype == DType::IQ2_XXS) run_dn_grp(std::integral_constant<DType, DType::IQ2_XXS>{});
+        else if (down_exps.dtype == DType::Q5_1) {
+            if (use_slots) {
+                moe_down_grouped_q5_1_kernel<BT_DN, R_PER_WARP, true><<<dn_grp_grid, dim3(32, wpb_grp), dn_grp_smem, stream>>>(
+                    static_cast<const BlockQ5_1_KQ *>(down_exps.ptr), aq8, d_top_w, exp_offsets, sorted_pairs, dn_target, K, ff, k_used);
+            } else {
+                moe_down_grouped_q5_1_kernel<BT_DN, R_PER_WARP, false><<<dn_grp_grid, dim3(32, wpb_grp), dn_grp_smem, stream>>>(
+                    static_cast<const BlockQ5_1_KQ *>(down_exps.ptr), aq8, d_top_w, exp_offsets, sorted_pairs, dn_target, K, ff, k_used);
+            }
+        }
         else throw std::runtime_error("launch_moe_ffn_kquant (grouped): unsupported down dtype");
 
         if (use_slots) {
@@ -4551,7 +4741,7 @@ void launch_moe_ffn_kquant_with_shared(
     const size_t dn_smem = static_cast<size_t>(std::max(ff >> 5, ff_sh >> 5)) * sizeof(BlockQ8_1_Act);
     const bool has_sh_q6 = (down_shexp.dtype == DType::Q6_K && down_shexp.is_soa);
     const bool has_sh_q8 = (down_exps.dtype == DType::Q8_0 && down_exps.is_soa && down_shexp.dtype == DType::Q8_0 && down_shexp.is_soa);
-    const bool has_sh = has_sh_q8 || (down_exps.dtype != DType::Q8_0 && has_sh_q6);
+    const bool has_sh = has_sh_q8 || (down_exps.dtype != DType::Q8_0 && down_exps.dtype != DType::Q5_1 && has_sh_q6);
     const auto * sh_ql = has_sh_q6 ? static_cast<const int4 *>(down_shexp.ptr)           : nullptr;
     const auto * sh_qh = has_sh_q6 ? static_cast<const int4 *>(down_shexp.aux_ptr)       : nullptr;
     const auto * sh_sc = has_sh_q6 ? static_cast<const int8_t *>(down_shexp.scales_ptr)  : nullptr;
@@ -4592,6 +4782,10 @@ void launch_moe_ffn_kquant_with_shared(
     else if (down_exps.dtype == DType::Q5_K)    run_dn(std::integral_constant<DType, DType::Q5_K>{});
     else if (down_exps.dtype == DType::IQ2_S)   run_dn(std::integral_constant<DType, DType::IQ2_S>{});
     else if (down_exps.dtype == DType::IQ2_XXS) run_dn(std::integral_constant<DType, DType::IQ2_XXS>{});
+    else if (down_exps.dtype == DType::Q5_1) {
+        moe_down_q5_1_kernel<<<dn_grid, dim3(32, wpb), dn_smem, stream>>>(
+            static_cast<const BlockQ5_1_KQ *>(down_exps.ptr), aq8, d_top_ids, d_top_w, d_out, K, ff, k_used);
+    }
     else throw std::runtime_error("launch_moe_ffn_kquant: unsupported down dtype");
 
     if (!has_sh && down_shexp.valid()) {

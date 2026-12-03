@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // for LayerHook
+#include "core/model_interface.h"
+#include "models/inkling2_loop_config.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -12,46 +13,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct Inkling2Config {
-    int   n_phys               = 24;
-    int   n_slots              = 48; // logical KV/conv slots = n_phys + (n_passes - 1)*(core_end - core_start)
-    int   core_start           = 6;
-    int   core_end             = 18;
-    int   n_passes             = 3;
-    int   gate_rank            = 64;
-    int   attn_res_block_size  = 6;
-
-    int   n_embd               = 2304;
-    int   n_head               = 24;
-    int   n_head_kv            = 8;
-    int   head_dim             = 128;
-    int   n_expert             = 128;
-    int   n_expert_used        = 8;
-    int   n_ff_exp             = 1152;
-    int   n_vocab_padded       = 201024;
-    int   n_vocab_unpadded     = 200058;
-
-    int   swa_window           = 1024;
-    int   swa_cap              = 4096; // ring buffer size for SWA KV slots (allows up to 3072-tok prefix rollback!)
-    int   n_conv               = 4;
-    int   n_rel                = 16;
-    int   n_rel_extent         = 1024;
-    float qk_clip              = 22.627417f;
-    float rel_clip             = 8.0f;
-    int   log_scale_floor      = 8192;
-    float log_scale_alpha      = 0.1f;
-    float situ_beta            = 4.0f;
-    float situ_linear_beta     = 25.0f;
-    float expert_weights_scale = 8.0f;
-    float logit_softcap        = 30.0f;
-    float rms_eps              = 1e-6f;
-
-    int         max_ctx        = 192000;
-    KvCacheType kv_type        = KvCacheType::Q8_0;
-
-    std::vector<bool> is_swa; // [n_phys]
-};
 
 struct Inkling2LoopCtrlWeights {
     DeviceTensor msg_query;        // [n_embd, 4] F32
@@ -85,10 +46,30 @@ struct Inkling2LayerWeights {
     DeviceTensor ffn_exp_probs_b;
     DeviceTensor ffn_gate_up_exps;
     DeviceTensor ffn_down_exps;
+    // Remote expert slice [split_e_, n_expert) on GPU 1 when expert_split_mode_ is active
+    DeviceTensor ffn_gate_up_exps_r;
+    DeviceTensor ffn_down_exps_r;
 
     // Loop controller (only populated for ip in [core_start, core_end))
     bool has_loop_ctrl = false;
     Inkling2LoopCtrlWeights loop;
+
+    // Optional runtime attention LoRA (RKLO v1: 0=q, 1=k, 2=v, 3=o)
+    struct LoraSlot {
+        float * d_A    = nullptr; // [rank, in_dim] F32
+        float * d_B    = nullptr; // [out_dim, rank] F32
+        int     in_dim = 0;
+        int     out_dim = 0;
+        int     rank   = 0;
+        float   scale  = 0.0f;
+    };
+    LoraSlot lora[4];
+
+    // Optional ResidualMoEBank sidecar (blk.{ip}.res_ffn_*)
+    bool         has_res_moe = false;
+    DeviceTensor res_ffn_gate_inp;     // F32 [H, E]
+    DeviceTensor res_ffn_gate_up_exps; // Q8_0 / IQ4_NL SoA [H, 2*I, E]
+    DeviceTensor res_ffn_down_exps;    // Q8_0 / IQ4_NL SoA [I, H, E]
 };
 
 class Inkling2LoopModel {
@@ -106,13 +87,7 @@ public:
 
     void reset_state();
 
-    struct ConvCheckpoint {
-        int pos = 0;
-        std::vector<std::vector<float>> conv_k;
-        std::vector<std::vector<float>> conv_v;
-        std::vector<std::vector<float>> conv_attn;
-        std::vector<std::vector<float>> conv_ffn;
-    };
+    using ConvCheckpoint = Inkling2ConvCheckpoint;
     void save_conv_checkpoint(ConvCheckpoint & out, int pos) const;
     void restore_conv_checkpoint(const ConvCheckpoint & cp);
 
@@ -122,6 +97,16 @@ public:
     }
 
     void set_layer_hook(LayerHook * hook) { hook_ = hook; invalidate_graphs(); }
+    void load_lora(const std::string & rklo_path);
+    void load_resmoe(const std::string & gguf_path, float scale = 1.0f);
+    void set_resmoe_scale(float scale) { res_moe_scale_ = scale; invalidate_graphs(); }
+    bool has_resmoe() const { return res_moe_layers_ > 0; }
+    int  resmoe_layers() const { return res_moe_layers_; }
+    int  resmoe_n_expert() const { return res_moe_n_expert_; }
+    int  resmoe_k_used() const { return res_moe_k_used_; }
+    int  resmoe_ff() const { return res_moe_ff_; }
+    float resmoe_scale() const { return res_moe_scale_; }
+    const std::string & resmoe_path() const { return res_moe_path_; }
     void set_use_cuda_graphs(bool enable) { use_cuda_graphs_ = enable; invalidate_graphs(); }
     void warmup_decode_graphs();
 
@@ -199,17 +184,24 @@ private:
         float *   d_logits   = nullptr; // [n_vocab_padded]
         int32_t * d_argmax   = nullptr; // [1]
 
-        void * d_scratch     = nullptr;
-        size_t scratch_bytes = 0;
+        void *  d_scratch     = nullptr;
+        size_t  scratch_bytes = 0;
+        float * d_lora_tmp    = nullptr; // [max_batch_, lora_max_rank_]
+
+        // Concurrent asymmetric expert-split fields
+        float *     d_remote_out = nullptr; // [max_batch_, n_embd] on GPU 0
+        int32_t *   d_step_id    = nullptr; // [1] monotonic step counter for mapped-host spin-sync
+        cudaEvent_t router_done  = nullptr; // GPU 0 -> GPU 1 prefill/non-graph router sync
     };
 
-    void run_layer(DevRuntime & rt, int il, int ip, int T, int & n_blocks, bool has_messages, int kv_len_max);
-    void run_prelude(int T, int kv_len_max);
-    void run_core(int T, int kv_len_max);
+    void run_layer(DevRuntime & rt, int il, int ip, int T, int & n_blocks, bool has_messages, int kv_len_max, bool use_mapped_sync = false);
+    void run_prelude(int T, int kv_len_max, bool use_mapped_sync = false);
+    void run_core(int T, int kv_len_max, bool use_mapped_sync = false);
     void run_postlude_prefix(int T, int kv_len_max);
-    void run_postlude_and_head(int T, bool run_argmax, int kv_len_max);
+    void run_postlude_and_head(int T, bool run_argmax, int kv_len_max, bool use_mapped_sync = false);
     void run_head_only(bool run_argmax);
-    void run_single_gpu_all(int T, bool run_argmax, int kv_len_max);
+    void run_single_gpu_all(int T, bool run_argmax, int kv_len_max, bool use_mapped_sync = false);
+    void capture_es_worker_graph();
     void capture_decode_graphs();
     void invalidate_graphs() noexcept;
 
@@ -229,17 +221,37 @@ private:
     std::vector<float *> conv_ffn_;
 
     // 1-GPU: runtimes_.size() == 1 (all layers on rt[0], 1 single CUDA Graph)
+    // 2-GPU concurrent expert-split (expert_split_mode_): rt[0] = all 24 layers + KV + [0, split_e_) experts,
+    //       rt[1] = cold tok_embd + [split_e_, n_expert) experts; 2 spin-synced CUDA Graphs on decode!
     // 2-GPU symmetric (postlude_split_ip_ < 0): rt[0] = prelude + postlude + embd/out, rt[1] = looped core (3 CUDA Graphs)
-    // 2-GPU asymmetric (postlude_split_ip_ >= core_end): rt[0] = embd + [0, postlude_split_ip_), rt[1] = [postlude_split_ip_, n_phys) + out (2 CUDA Graphs, 1 hop)
+    // 2-GPU asymmetric (postlude_split_ip_ >= core_end): rt[0] = embd + [0, postlude_split_ip_), rt[1] = [postlude_split_ip_, n_phys) + out
     std::vector<DevRuntime> runtimes_;
+    bool                    expert_split_mode_ = false;
+    int                     split_e_           = 0;
+    std::vector<int>        layer_split_e_;     // [n_phys]: [0, se) on GPU0, [se, n_expert) on GPU1; se == n_expert -> 100% GPU0!
     int                     postlude_split_ip_ = -1;
-    cudaGraphExec_t         graph_all_         = nullptr; // 1-GPU
+    cudaGraphExec_t         graph_all_         = nullptr; // 1-GPU or expert-split GPU0 main graph
+    cudaGraphExec_t         graph_es_worker_   = nullptr; // expert-split GPU1 worker graph
     cudaGraphExec_t         graph_prelude_     = nullptr; // 2-GPU GPU0 (prelude, or prelude+core+postlude_prefix when asymmetric)
     cudaGraphExec_t         graph_core_        = nullptr; // 2-GPU GPU1 (symmetric mode only)
     cudaGraphExec_t         graph_postlude_    = nullptr; // 2-GPU postlude (GPU0 symmetric, GPU1 asymmetric)
     cudaGraphExec_t         graph_head_        = nullptr; // 2-GPU asymmetric lm_head on GPU0
 
+    // Zero-copy mapped host slots for concurrent dual-GPU decode CUDA Graphs
+    void *                  h_split_slots_     = nullptr;
+    void *                  d_split_slots_0_   = nullptr;
+    void *                  d_split_slots_1_   = nullptr;
+    int32_t                 split_step_id_     = 0;
+
     int         max_batch_       = 256;
+    int         lora_max_rank_   = 0;
+    bool        has_any_lora_    = false;
+    std::string res_moe_path_;
+    int         res_moe_layers_   = 0;
+    int         res_moe_n_expert_ = 0;
+    int         res_moe_k_used_   = 0;
+    int         res_moe_ff_       = 0;
+    float       res_moe_scale_    = 1.0f;
     bool        use_cuda_graphs_ = true;
     bool        graphs_ready_    = false;
     LayerHook * hook_            = nullptr;

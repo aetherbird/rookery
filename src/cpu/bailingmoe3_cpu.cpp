@@ -1,4 +1,7 @@
 #include "cpu/bailingmoe3_cpu.h"
+#include "cpu/rknpu_matmul.h"
+#include "engram/engram_sidecar.h"
+#include "models/bailingmoe3_runner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,30 +10,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include <variant>
 
 namespace rookery::cpu {
 
 namespace {
 
-template <typename T>
-std::vector<T> read_num_arr(const ShardedGguf & sg, const std::string & key, size_t n_def, T def_val) {
-    std::vector<T> out(n_def, def_val);
-    if (!sg.has_kv(key)) return out;
-    const auto & kv = sg.kv(key);
-    if (auto * v = std::get_if<std::vector<uint64_t>>(&kv.data)) {
-        out.resize(v->size());
-        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<std::vector<int64_t>>(&kv.data)) {
-        out.resize(v->size());
-        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<std::vector<double>>(&kv.data)) {
-        out.resize(v->size());
-        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<double>(&kv.data)) {
-        out.assign(n_def, static_cast<T>(*v));
-    }
-    return out;
+template <typename Fn>
+inline void b3_cpu_prof_mark(bool prof, double & acc, Fn && fn) {
+    if (!prof) { fn(); return; }
+    const auto a = std::chrono::steady_clock::now();
+    fn();
+    const auto b = std::chrono::steady_clock::now();
+    acc += std::chrono::duration<double, std::milli>(b - a).count();
 }
 
 } // namespace
@@ -57,50 +48,8 @@ void BailingMoe3CpuModel::load(const std::string & gguf_path,
     pool_.init(n_threads);
     print_cpu_caps(pool_.num_threads());
 
-    sg_ = ShardedGguf::open(gguf_path);
-    const std::string arch = sg_.get_str("general.architecture");
-    if (arch != "bailingmoe3") {
-        throw std::runtime_error("Expected bailingmoe3 GGUF, got: " + arch);
-    }
-    const std::string pfx = arch + ".";
-
-    cfg_.n_blocks             = static_cast<int>(sg_.get_u64(pfx + "block_count", 24));
-    cfg_.n_nextn              = static_cast<int>(sg_.get_u64(pfx + "nextn_predict_layers", 0));
-    cfg_.n_layers             = cfg_.n_blocks - cfg_.n_nextn;
-    cfg_.n_dense_lead         = static_cast<int>(sg_.get_u64(pfx + "leading_dense_block_count", 1));
-    cfg_.n_embd               = static_cast<int>(sg_.get_u64(pfx + "embedding_length", 1536));
-    cfg_.n_ff_dense           = static_cast<int>(sg_.get_u64(pfx + "feed_forward_length", 4608));
-    cfg_.n_vocab              = static_cast<int>(sg_.get_u64(pfx + "vocab_size", 157184));
-    cfg_.n_head               = static_cast<int>(sg_.get_u64(pfx + "attention.head_count", 16));
-    cfg_.kda_head_dim         = static_cast<int>(sg_.get_u64(pfx + "kda.head_dim", 128));
-    cfg_.kda_gate_lower_bound = static_cast<float>(sg_.get_f64(pfx + "kda.gate_lower_bound", -5.0));
-    cfg_.q_lora_rank          = static_cast<int>(sg_.get_u64(pfx + "attention.q_lora_rank", 0));
-    cfg_.kv_lora_rank         = static_cast<int>(sg_.get_u64(pfx + "attention.kv_lora_rank", 512));
-    cfg_.rope_dim             = static_cast<int>(sg_.get_u64(pfx + "rope.dimension_count", 64));
-    cfg_.qk_head_dim_mla      = static_cast<int>(sg_.get_u64(pfx + "attention.key_length_mla", 192));
-    cfg_.v_head_dim_mla       = static_cast<int>(sg_.get_u64(pfx + "attention.value_length_mla", 128));
-    cfg_.rope_freq_base       = static_cast<float>(sg_.get_f64(pfx + "rope.freq_base", 6000000.0));
-    cfg_.n_expert             = static_cast<int>(sg_.get_u64(pfx + "expert_count", 128));
-    cfg_.n_expert_used        = static_cast<int>(sg_.get_u64(pfx + "expert_used_count", 8));
-    cfg_.n_expert_groups      = static_cast<int>(sg_.get_u64(pfx + "expert_group_count", 0));
-    cfg_.n_group_used         = static_cast<int>(sg_.get_u64(pfx + "expert_group_used_count", 0));
-    cfg_.n_ff_exp             = static_cast<int>(sg_.get_u64(pfx + "expert_feed_forward_length", 512));
-    cfg_.n_ff_shexp           = static_cast<int>(sg_.get_u64(pfx + "expert_shared_feed_forward_length", cfg_.n_ff_exp));
-    cfg_.expert_weights_norm  = sg_.get_bool(pfx + "expert_weights_norm", true);
-    cfg_.expert_weights_scale = static_cast<float>(sg_.get_f64(pfx + "expert_weights_scale", 2.5));
-    if (cfg_.expert_weights_scale == 0.0f) cfg_.expert_weights_scale = 1.0f;
-    cfg_.rms_eps              = static_cast<float>(sg_.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-6));
-    cfg_.max_ctx              = max_ctx;
-    cfg_.kv_type              = kv_type;
-    cfg_.kv_q8_0              = (kv_type != KvCacheType::F16);
-
-    cfg_.head_count_kv      = read_num_arr<int>(sg_, pfx + "attention.head_count_kv", cfg_.n_blocks, 0);
-    cfg_.swiglu_clamp_exp   = read_num_arr<float>(sg_, pfx + "swiglu_clamp_exp", cfg_.n_blocks, 0.0f);
-    cfg_.swiglu_clamp_shexp = read_num_arr<float>(sg_, pfx + "swiglu_clamp_shexp", cfg_.n_blocks, 0.0f);
-
-    if (cfg_.kv_lora_rank != 512 || cfg_.rope_dim != 64) {
-        throw std::runtime_error("BailingMoe3CpuModel expects kv_lora_rank=512, rope_dim=64");
-    }
+    sg_  = ShardedGguf::open(gguf_path);
+    cfg_ = parse_bailingmoe3_config(sg_, max_ctx, kv_type);
 
     tok_embd_    = bind_tensor("token_embd.weight");
     output_norm_ = bind_tensor("output_norm.weight");
@@ -286,27 +235,11 @@ void BailingMoe3CpuModel::ensure_batch_buffers(int T) {
     top_w_.resize(static_cast<size_t>(T) * cfg_.n_expert_used);
 }
 
-void BailingMoe3CpuModel::run_forward(const int32_t * tokens, const int32_t * positions, int T, float * out_logits) {
+void BailingMoe3CpuModel::run_forward(const int32_t * tokens, const int32_t * positions, int T, float * out_logits, bool compute_logits) {
     ensure_batch_buffers(T);
 
-    const int   qk_nope   = cfg_.qk_head_dim_mla - cfg_.rope_dim;
-    const float kda_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.kda_head_dim));
-    const float mla_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.qk_head_dim_mla));
+    const int qk_nope = cfg_.qk_head_dim_mla - cfg_.rope_dim;
 
-    auto dt_needs_q8 = [](DType dt) -> bool {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-        return dt == DType::Q8_0 || dt == DType::Q5_0 || dt == DType::Q4_0;
-#else
-        return dt == DType::Q8_0;
-#endif
-    };
-    auto dt_needs_q8k = [](DType dt) -> bool {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-        return dt == DType::Q6_K || dt == DType::Q4_K || dt == DType::Q5_K;
-#else
-        return dt == DType::Q6_K;
-#endif
-    };
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512VNNI__)
     const bool use_direct = (T < 12);
 #else
@@ -317,191 +250,242 @@ void BailingMoe3CpuModel::run_forward(const int32_t * tokens, const int32_t * po
     double ms_kda_proj = 0, ms_kda_conv = 0, ms_kda_rec = 0, ms_kda_out = 0;
     double ms_mla_proj = 0, ms_mla_prep = 0, ms_mla_attn = 0, ms_mla_out = 0;
     double ms_dense = 0, ms_router = 0, ms_moe = 0, ms_head = 0, ms_norm = 0;
-    auto mark = [&](double & acc, auto fn) {
-        if (!prof) { fn(); return; }
-        const auto a = std::chrono::steady_clock::now();
-        fn();
-        const auto b = std::chrono::steady_clock::now();
-        acc += std::chrono::duration<double, std::milli>(b - a).count();
-    };
+    auto mark = [&](double & acc, auto fn) { b3_cpu_prof_mark(prof, acc, fn); };
 
     embedding_lookup(tok_embd_, tokens, cur_.data(), cfg_.n_embd, T);
 
-    bool attn_norm_ready = false;
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        const auto & L = layers_[il];
+    struct CpuOps {
+        BailingMoe3CpuModel & self;
+        const int32_t *       positions;
+        int                   qk_nope;
+        bool                  use_direct;
+        bool                  prof;
+        double &              ms_kda_proj;
+        double &              ms_kda_conv;
+        double &              ms_kda_rec;
+        double &              ms_kda_out;
+        double &              ms_mla_proj;
+        double &              ms_mla_prep;
+        double &              ms_mla_attn;
+        double &              ms_mla_out;
+        double &              ms_dense;
+        double &              ms_router;
+        double &              ms_moe;
+        double &              ms_norm;
 
-        if (!attn_norm_ready) {
-            mark(ms_norm, [&]() {
-                rmsnorm(cur_.data(), static_cast<const float *>(L.attn_norm.ptr), x_norm_.data(), cfg_.n_embd, T, cfg_.rms_eps);
+        static bool dt_needs_q8(DType dt) {
+            return dt == DType::Q8_0 || dt == DType::Q5_0 || dt == DType::Q4_0 || dt == DType::IQ4_NL;
+        }
+        static bool dt_needs_q8k(DType dt) {
+            return dt == DType::Q6_K || dt == DType::Q5_K || dt == DType::Q4_K ||
+                   dt == DType::Q3_K || dt == DType::Q2_K ||
+                   dt == DType::IQ4_XS || dt == DType::IQ3_S || dt == DType::IQ3_XXS || dt == DType::IQ2_S;
+        }
+
+        bool is_kda(int il) const { return self.layers_[il].is_kda; }
+
+        void attn_rmsnorm(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            b3_cpu_prof_mark(prof, ms_norm, [&]() {
+                rmsnorm(self.cur_.data(), static_cast<const float *>(L.attn_norm.ptr), self.x_norm_.data(), self.cfg_.n_embd, T_cur, self.cfg_.rms_eps);
             });
         }
-        attn_norm_ready = false;
 
-        if (L.is_kda) {
-            mark(ms_kda_proj, [&]() {
-                const bool need_q8  = use_direct && (dt_needs_q8(L.wq.dtype) || dt_needs_q8(L.wk.dtype) || dt_needs_q8(L.wv.dtype) ||
-                                                     dt_needs_q8(L.ssm_f_a.dtype) || dt_needs_q8(L.ssm_beta.dtype) || dt_needs_q8(L.ssm_g_a.dtype));
-                const bool need_q8k = use_direct && (dt_needs_q8k(L.wq.dtype) || dt_needs_q8k(L.wk.dtype) || dt_needs_q8k(L.wv.dtype) ||
-                                                     dt_needs_q8k(L.ssm_f_a.dtype) || dt_needs_q8k(L.ssm_beta.dtype) || dt_needs_q8k(L.ssm_g_a.dtype));
-                if (need_q8)  quantize_rows_q8_0(pool_, x_norm_.data(), x_q8_.data(),  T, cfg_.n_embd);
-                if (need_q8k) quantize_rows_q8_k(pool_, x_norm_.data(), x_q8k_.data(), T, cfg_.n_embd);
+        void kda_branch(int il, int T_cur, float kda_scale) const {
+            const auto & L = self.layers_[il];
+            b3_cpu_prof_mark(prof, ms_kda_proj, [&]() {
+                const bool npu_on = RknpuEngine::instance().available() && (T_cur >= RknpuEngine::instance().min_batch());
+                const bool need_q8  = !npu_on && use_direct && (dt_needs_q8(L.wq.dtype) || dt_needs_q8(L.wk.dtype) || dt_needs_q8(L.wv.dtype) ||
+                                                                dt_needs_q8(L.ssm_f_a.dtype) || dt_needs_q8(L.ssm_beta.dtype) || dt_needs_q8(L.ssm_g_a.dtype));
+                const bool need_q8k = !npu_on && use_direct && (dt_needs_q8k(L.wq.dtype) || dt_needs_q8k(L.wk.dtype) || dt_needs_q8k(L.wv.dtype) ||
+                                                                dt_needs_q8k(L.ssm_f_a.dtype) || dt_needs_q8k(L.ssm_beta.dtype) || dt_needs_q8k(L.ssm_g_a.dtype));
+                if (need_q8)  quantize_rows_q8_0(self.pool_, self.x_norm_.data(), self.x_q8_.data(),  T_cur, self.cfg_.n_embd);
+                if (need_q8k) quantize_rows_q8_k(self.pool_, self.x_norm_.data(), self.x_q8k_.data(), T_cur, self.cfg_.n_embd);
 
                 const LinearSpec specs[6] = {
-                    {&L.wq,       kda_q_.data()},
-                    {&L.wk,       kda_k_.data()},
-                    {&L.wv,       kda_v_.data()},
-                    {&L.ssm_f_a,  kda_g_.data()},
-                    {&L.ssm_beta, kda_beta_.data()},
-                    {&L.ssm_g_a,  kda_gate_.data()},
+                    {&L.wq,       self.kda_q_.data()},
+                    {&L.wk,       self.kda_k_.data()},
+                    {&L.wv,       self.kda_v_.data()},
+                    {&L.ssm_f_a,  self.kda_g_.data()},
+                    {&L.ssm_beta, self.kda_beta_.data()},
+                    {&L.ssm_g_a,  self.kda_gate_.data()},
                 };
-                linear_multi(pool_, specs, 6, x_norm_.data(), need_q8 ? x_q8_.data() : nullptr, need_q8k ? x_q8k_.data() : nullptr, T);
+                linear_multi(self.pool_, specs, 6, self.x_norm_.data(), need_q8 ? self.x_q8_.data() : nullptr, need_q8k ? self.x_q8k_.data() : nullptr, T_cur);
             });
 
-            mark(ms_kda_conv, [&]() {
+            b3_cpu_prof_mark(prof, ms_kda_conv, [&]() {
                 ssm_conv1d_silu_qkv_l2(
-                    pool_,
-                    kda_q_.data(), kda_k_.data(), kda_v_.data(),
+                    self.pool_,
+                    self.kda_q_.data(), self.kda_k_.data(), self.kda_v_.data(),
                     static_cast<const float *>(L.ssm_conv_q.ptr),
                     static_cast<const float *>(L.ssm_conv_k.ptr),
                     static_cast<const float *>(L.ssm_conv_v.ptr),
-                    kda_conv_q_[il].data(), kda_conv_k_[il].data(), kda_conv_v_[il].data(),
-                    kda_qc_.data(), kda_kc_.data(), kda_vc_.data(),
-                    T, cfg_.n_head, cfg_.rms_eps);
+                    self.kda_conv_q_[il].data(), self.kda_conv_k_[il].data(), self.kda_conv_v_[il].data(),
+                    self.kda_qc_.data(), self.kda_kc_.data(), self.kda_vc_.data(),
+                    T_cur, self.cfg_.n_head, self.cfg_.rms_eps);
                 kda_gate_and_beta(
-                    pool_,
-                    kda_g_.data(), static_cast<const float *>(L.ssm_dt_bias.ptr),
-                    static_cast<const float *>(L.ssm_a.ptr), kda_beta_.data(),
-                    cfg_.kda_gate_lower_bound, T, cfg_.n_head, cfg_.kda_head_dim, /*negate_a=*/false);
+                    self.pool_,
+                    self.kda_g_.data(), static_cast<const float *>(L.ssm_dt_bias.ptr),
+                    static_cast<const float *>(L.ssm_a.ptr), self.kda_beta_.data(),
+                    self.cfg_.kda_gate_lower_bound, T_cur, self.cfg_.n_head, self.cfg_.kda_head_dim, /*negate_a=*/false);
             });
 
-            mark(ms_kda_rec, [&]() {
+            b3_cpu_prof_mark(prof, ms_kda_rec, [&]() {
                 gated_delta_net_d128(
-                    pool_,
-                    kda_qc_.data(), kda_kc_.data(), kda_vc_.data(), kda_g_.data(), kda_beta_.data(),
-                    kda_state_[il].data(), kda_out_.data(), T, cfg_.n_head, kda_scale);
+                    self.pool_,
+                    self.kda_qc_.data(), self.kda_kc_.data(), self.kda_vc_.data(), self.kda_g_.data(), self.kda_beta_.data(),
+                    self.kda_state_[il].data(), self.kda_out_.data(), T_cur, self.cfg_.n_head, kda_scale);
             });
 
-            mark(ms_kda_out, [&]() {
-                rms_norm_sigmoid_gate_d128(pool_, kda_out_.data(), static_cast<const float *>(L.ssm_norm.ptr),
-                                           kda_gate_.data(), T, cfg_.n_head, cfg_.rms_eps);
-                linear(pool_, L.wo, kda_out_.data(), nullptr, nullptr, sub_out_.data(), T);
-            });
-        } else {
-            mark(ms_mla_proj, [&]() {
-                const CpuTensor & wq_first = (cfg_.q_lora_rank > 0) ? L.wq_a : L.wq;
-                float * q_first_out        = (cfg_.q_lora_rank > 0) ? mla_qr_.data() : mla_qall_.data();
-                const bool need_q8  = use_direct && (dt_needs_q8(wq_first.dtype) || dt_needs_q8(L.wkv_a_mqa.dtype) || dt_needs_q8(L.attn_gate.dtype));
-                const bool need_q8k = use_direct && (dt_needs_q8k(wq_first.dtype) || dt_needs_q8k(L.wkv_a_mqa.dtype) || dt_needs_q8k(L.attn_gate.dtype));
-                if (need_q8)  quantize_rows_q8_0(pool_, x_norm_.data(), x_q8_.data(),  T, cfg_.n_embd);
-                if (need_q8k) quantize_rows_q8_k(pool_, x_norm_.data(), x_q8k_.data(), T, cfg_.n_embd);
-
-                const LinearSpec specs[3] = {
-                    {&wq_first,    q_first_out},
-                    {&L.wkv_a_mqa, mla_kvall_.data()},
-                    {&L.attn_gate, mla_gate_.data()},
-                };
-                linear_multi(pool_, specs, 3, x_norm_.data(), need_q8 ? x_q8_.data() : nullptr, need_q8k ? x_q8k_.data() : nullptr, T);
-                if (cfg_.q_lora_rank > 0) {
-                    rmsnorm(mla_qr_.data(), static_cast<const float *>(L.attn_q_a_norm.ptr), mla_qr_.data(), cfg_.q_lora_rank, T, cfg_.rms_eps);
-                    linear(pool_, L.wq_b, mla_qr_.data(), nullptr, nullptr, mla_qall_.data(), T);
-                }
-            });
-
-            void * kv_ptr = (cfg_.kv_type == KvCacheType::Q8_0) ? static_cast<void *>(mla_kv_q8_[il].data())
-                          : (cfg_.kv_type == KvCacheType::Q4_0) ? static_cast<void *>(mla_kv_q4_[il].data())
-                                                                : static_cast<void *>(mla_kv_f16_[il].data());
-            mark(ms_mla_prep, [&]() {
-                mla_rope_split_q(mla_qall_.data(), positions, mla_qnope_.data(), mla_qpe_.data(),
-                                 T, cfg_.n_head, qk_nope, cfg_.rope_dim, cfg_.rope_freq_base);
-                mla_kv_norm_rope_write_576(mla_kvall_.data(), static_cast<const float *>(L.attn_kv_a_norm.ptr),
-                                           positions, kv_ptr, cfg_.kv_type,
-                                           T, cfg_.rms_eps, cfg_.rope_freq_base);
-                batched_head_proj(pool_, L.wk_b, mla_qnope_.data(), mla_qabs_.data(), T);
-                mla_concat_q576(mla_qabs_.data(), mla_qpe_.data(), mla_q576_.data(), T, cfg_.n_head);
-            });
-
-            mark(ms_mla_attn, [&]() {
-                mla_attn_d576_v512(pool_, mla_q576_.data(), kv_ptr, cfg_.kv_type,
-                                   positions, mla_olat_.data(), T, cfg_.n_head, mla_scale);
-            });
-
-            mark(ms_mla_out, [&]() {
-                batched_head_proj(pool_, L.wv_b, mla_olat_.data(), mla_o_.data(), T);
-                mla_head_sigmoid_gate(mla_o_.data(), mla_gate_.data(), T, cfg_.n_head, cfg_.v_head_dim_mla);
-                linear(pool_, L.wo, mla_o_.data(), nullptr, nullptr, sub_out_.data(), T);
+            b3_cpu_prof_mark(prof, ms_kda_out, [&]() {
+                rms_norm_sigmoid_gate_d128(self.pool_, self.kda_out_.data(), static_cast<const float *>(L.ssm_norm.ptr),
+                                           self.kda_gate_.data(), T_cur, self.cfg_.n_head, self.cfg_.rms_eps);
+                linear(self.pool_, L.wo, self.kda_out_.data(), nullptr, nullptr, self.sub_out_.data(), T_cur);
             });
         }
 
-        mark(ms_norm, [&]() {
-            add_rmsnorm(cur_.data(), sub_out_.data(), static_cast<const float *>(L.ffn_norm.ptr), x_norm_.data(), cfg_.n_embd, T, cfg_.rms_eps);
-        });
+        void mla_branch(int il, int T_cur, float mla_scale) const {
+            const auto & L = self.layers_[il];
+            b3_cpu_prof_mark(prof, ms_mla_proj, [&]() {
+                const CpuTensor & wq_first = (self.cfg_.q_lora_rank > 0) ? L.wq_a : L.wq;
+                float * q_first_out        = (self.cfg_.q_lora_rank > 0) ? self.mla_qr_.data() : self.mla_qall_.data();
+                const bool npu_on   = RknpuEngine::instance().available() && (T_cur >= RknpuEngine::instance().min_batch());
+                const bool need_q8  = !npu_on && use_direct && (dt_needs_q8(wq_first.dtype) || dt_needs_q8(L.wkv_a_mqa.dtype) || dt_needs_q8(L.attn_gate.dtype));
+                const bool need_q8k = !npu_on && use_direct && (dt_needs_q8k(wq_first.dtype) || dt_needs_q8k(L.wkv_a_mqa.dtype) || dt_needs_q8k(L.attn_gate.dtype));
+                if (need_q8)  quantize_rows_q8_0(self.pool_, self.x_norm_.data(), self.x_q8_.data(),  T_cur, self.cfg_.n_embd);
+                if (need_q8k) quantize_rows_q8_k(self.pool_, self.x_norm_.data(), self.x_q8k_.data(), T_cur, self.cfg_.n_embd);
 
-        if (il < cfg_.n_dense_lead) {
-            mark(ms_dense, [&]() {
-                const bool need_q8  = use_direct && (dt_needs_q8(L.ffn_gate.dtype) || dt_needs_q8(L.ffn_up.dtype));
-                const bool need_q8k = use_direct && (dt_needs_q8k(L.ffn_gate.dtype) || dt_needs_q8k(L.ffn_up.dtype));
-                if (need_q8)  quantize_rows_q8_0(pool_, x_norm_.data(), x_q8_.data(),  T, cfg_.n_embd);
-                if (need_q8k) quantize_rows_q8_k(pool_, x_norm_.data(), x_q8k_.data(), T, cfg_.n_embd);
-                if (T == 1 && (cfg_.n_ff_dense % 256) == 0) {
-                    dense_ffn_swiglu_t1(pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
-                                        x_norm_.data(),
-                                        need_q8 ? x_q8_.data() : nullptr,
-                                        need_q8k ? x_q8k_.data() : nullptr,
-                                        sub_out_.data());
-                } else {
-                    const LinearSpec specs[2] = {{&L.ffn_gate, ffn_g_.data()}, {&L.ffn_up, ffn_u_.data()}};
-                    linear_multi(pool_, specs, 2, x_norm_.data(), need_q8 ? x_q8_.data() : nullptr, need_q8k ? x_q8k_.data() : nullptr, T);
-                    silu_mul_mt(pool_, ffn_g_.data(), ffn_u_.data(), ffn_g_.data(), static_cast<size_t>(T) * cfg_.n_ff_dense);
-                    linear(pool_, L.ffn_down, ffn_g_.data(), nullptr, nullptr, sub_out_.data(), T);
+                const LinearSpec specs[3] = {
+                    {&wq_first,    q_first_out},
+                    {&L.wkv_a_mqa, self.mla_kvall_.data()},
+                    {&L.attn_gate, self.mla_gate_.data()},
+                };
+                linear_multi(self.pool_, specs, 3, self.x_norm_.data(), need_q8 ? self.x_q8_.data() : nullptr, need_q8k ? self.x_q8k_.data() : nullptr, T_cur);
+                if (self.cfg_.q_lora_rank > 0) {
+                    rmsnorm(self.mla_qr_.data(), static_cast<const float *>(L.attn_q_a_norm.ptr), self.mla_qr_.data(), self.cfg_.q_lora_rank, T_cur, self.cfg_.rms_eps);
+                    linear(self.pool_, L.wq_b, self.mla_qr_.data(), nullptr, nullptr, self.mla_qall_.data(), T_cur);
                 }
             });
-        } else {
-            mark(ms_router, [&]() {
-                linear(pool_, L.ffn_gate_inp, x_norm_.data(), nullptr, nullptr, router_.data(), T);
-                moe_route_sigmoid(
-                    router_.data(), static_cast<const float *>(L.ffn_exp_probs_b.ptr),
-                    top_ids_.data(), top_w_.data(),
-                    T, cfg_.n_expert, cfg_.n_expert_used, cfg_.expert_weights_norm, cfg_.expert_weights_scale,
-                    cfg_.n_expert_groups, cfg_.n_group_used);
+
+            void * kv_ptr = (self.cfg_.kv_type == KvCacheType::Q8_0) ? static_cast<void *>(self.mla_kv_q8_[il].data())
+                          : (self.cfg_.kv_type == KvCacheType::Q4_0) ? static_cast<void *>(self.mla_kv_q4_[il].data())
+                                                                     : static_cast<void *>(self.mla_kv_f16_[il].data());
+            b3_cpu_prof_mark(prof, ms_mla_prep, [&]() {
+                mla_rope_split_q(self.mla_qall_.data(), positions, self.mla_qnope_.data(), self.mla_qpe_.data(),
+                                 T_cur, self.cfg_.n_head, qk_nope, self.cfg_.rope_dim, self.cfg_.rope_freq_base);
+                mla_kv_norm_rope_write_576(self.mla_kvall_.data(), static_cast<const float *>(L.attn_kv_a_norm.ptr),
+                                           positions, kv_ptr, self.cfg_.kv_type,
+                                           T_cur, self.cfg_.rms_eps, self.cfg_.rope_freq_base);
+                batched_head_proj(self.pool_, L.wk_b, self.mla_qnope_.data(), self.mla_qabs_.data(), T_cur);
+                mla_concat_q576(self.mla_qabs_.data(), self.mla_qpe_.data(), self.mla_q576_.data(), T_cur, self.cfg_.n_head);
             });
-            mark(ms_moe, [&]() {
+
+            b3_cpu_prof_mark(prof, ms_mla_attn, [&]() {
+                mla_attn_d576_v512(self.pool_, self.mla_q576_.data(), kv_ptr, self.cfg_.kv_type,
+                                   positions, self.mla_olat_.data(), T_cur, self.cfg_.n_head, mla_scale);
+            });
+
+            b3_cpu_prof_mark(prof, ms_mla_out, [&]() {
+                batched_head_proj(self.pool_, L.wv_b, self.mla_olat_.data(), self.mla_o_.data(), T_cur);
+                mla_head_sigmoid_gate(self.mla_o_.data(), self.mla_gate_.data(), T_cur, self.cfg_.n_head, self.cfg_.v_head_dim_mla);
+                linear(self.pool_, L.wo, self.mla_o_.data(), nullptr, nullptr, self.sub_out_.data(), T_cur);
+            });
+        }
+
+        void add_rmsnorm_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            b3_cpu_prof_mark(prof, ms_norm, [&]() {
+                add_rmsnorm(self.cur_.data(), self.sub_out_.data(), static_cast<const float *>(L.ffn_norm.ptr), self.x_norm_.data(), self.cfg_.n_embd, T_cur, self.cfg_.rms_eps);
+            });
+        }
+
+        void dense_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            b3_cpu_prof_mark(prof, ms_dense, [&]() {
+                if (T_cur == 1 && (self.cfg_.n_ff_dense % 256) == 0) {
+                    const bool need_q8  = use_direct && (dt_needs_q8(L.ffn_gate.dtype) || dt_needs_q8(L.ffn_up.dtype));
+                    const bool need_q8k = use_direct && (dt_needs_q8k(L.ffn_gate.dtype) || dt_needs_q8k(L.ffn_up.dtype));
+                    if (need_q8)  quantize_rows_q8_0(self.pool_, self.x_norm_.data(), self.x_q8_.data(),  T_cur, self.cfg_.n_embd);
+                    if (need_q8k) quantize_rows_q8_k(self.pool_, self.x_norm_.data(), self.x_q8k_.data(), T_cur, self.cfg_.n_embd);
+                    dense_ffn_swiglu_t1(self.pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                        self.x_norm_.data(),
+                                        need_q8 ? self.x_q8_.data() : nullptr,
+                                        need_q8k ? self.x_q8k_.data() : nullptr,
+                                        self.sub_out_.data());
+                } else if (!RknpuEngine::instance().gated_ffn(&self.pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                                              self.x_norm_.data(), self.sub_out_.data(), T_cur, /*is_geglu=*/false)) {
+                    const bool need_q8  = use_direct && (dt_needs_q8(L.ffn_gate.dtype) || dt_needs_q8(L.ffn_up.dtype));
+                    const bool need_q8k = use_direct && (dt_needs_q8k(L.ffn_gate.dtype) || dt_needs_q8k(L.ffn_up.dtype));
+                    if (need_q8)  quantize_rows_q8_0(self.pool_, self.x_norm_.data(), self.x_q8_.data(),  T_cur, self.cfg_.n_embd);
+                    if (need_q8k) quantize_rows_q8_k(self.pool_, self.x_norm_.data(), self.x_q8k_.data(), T_cur, self.cfg_.n_embd);
+                    const LinearSpec specs[2] = {{&L.ffn_gate, self.ffn_g_.data()}, {&L.ffn_up, self.ffn_u_.data()}};
+                    linear_multi(self.pool_, specs, 2, self.x_norm_.data(), need_q8 ? self.x_q8_.data() : nullptr, need_q8k ? self.x_q8k_.data() : nullptr, T_cur);
+                    silu_mul_mt(self.pool_, self.ffn_g_.data(), self.ffn_u_.data(), self.ffn_g_.data(), static_cast<size_t>(T_cur) * self.cfg_.n_ff_dense);
+                    linear(self.pool_, L.ffn_down, self.ffn_g_.data(), nullptr, nullptr, self.sub_out_.data(), T_cur);
+                }
+            });
+        }
+
+        void moe_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            b3_cpu_prof_mark(prof, ms_router, [&]() {
+                linear(self.pool_, L.ffn_gate_inp, self.x_norm_.data(), nullptr, nullptr, self.router_.data(), T_cur);
+                moe_route_sigmoid(
+                    self.router_.data(), static_cast<const float *>(L.ffn_exp_probs_b.ptr),
+                    self.top_ids_.data(), self.top_w_.data(),
+                    T_cur, self.cfg_.n_expert, self.cfg_.n_expert_used, self.cfg_.expert_weights_norm, self.cfg_.expert_weights_scale,
+                    self.cfg_.n_expert_groups, self.cfg_.n_group_used);
+            });
+            b3_cpu_prof_mark(prof, ms_moe, [&]() {
                 const bool need_q8  = (dt_needs_q8(L.ffn_gate_exps.dtype) || dt_needs_q8(L.ffn_up_exps.dtype) ||
                                        dt_needs_q8(L.ffn_gate_shexp.dtype) || dt_needs_q8(L.ffn_up_shexp.dtype));
                 const bool need_q8k = (dt_needs_q8k(L.ffn_gate_exps.dtype) || dt_needs_q8k(L.ffn_up_exps.dtype) ||
                                        dt_needs_q8k(L.ffn_gate_shexp.dtype) || dt_needs_q8k(L.ffn_up_shexp.dtype));
-                if (need_q8)  quantize_rows_q8_0(pool_, x_norm_.data(), x_q8_.data(),  T, cfg_.n_embd);
-                if (need_q8k) quantize_rows_q8_k(pool_, x_norm_.data(), x_q8k_.data(), T, cfg_.n_embd);
-                const float c_exp = (il < static_cast<int>(cfg_.swiglu_clamp_exp.size())) ? cfg_.swiglu_clamp_exp[il] : 0.0f;
-                const float c_sh  = (il < static_cast<int>(cfg_.swiglu_clamp_shexp.size())) ? cfg_.swiglu_clamp_shexp[il] : 0.0f;
+                if (need_q8)  quantize_rows_q8_0(self.pool_, self.x_norm_.data(), self.x_q8_.data(),  T_cur, self.cfg_.n_embd);
+                if (need_q8k) quantize_rows_q8_k(self.pool_, self.x_norm_.data(), self.x_q8k_.data(), T_cur, self.cfg_.n_embd);
+                const float c_exp = (il < static_cast<int>(self.cfg_.swiglu_clamp_exp.size())) ? self.cfg_.swiglu_clamp_exp[il] : 0.0f;
+                const float c_sh  = (il < static_cast<int>(self.cfg_.swiglu_clamp_shexp.size())) ? self.cfg_.swiglu_clamp_shexp[il] : 0.0f;
                 moe_ffn_with_shared(
-                    pool_,
+                    self.pool_,
                     L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
                     L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
-                    x_norm_.data(), need_q8 ? x_q8_.data() : nullptr, need_q8k ? x_q8k_.data() : nullptr,
-                    top_ids_.data(), top_w_.data(), sub_out_.data(),
-                    T, cfg_.n_expert_used, c_exp, c_sh);
+                    self.x_norm_.data(), need_q8 ? self.x_q8_.data() : nullptr, need_q8k ? self.x_q8k_.data() : nullptr,
+                    self.top_ids_.data(), self.top_w_.data(), self.sub_out_.data(),
+                    T_cur, self.cfg_.n_expert_used, c_exp, c_sh);
             });
         }
 
-        if (il + 1 < cfg_.n_layers) {
-            mark(ms_norm, [&]() {
-                add_rmsnorm(cur_.data(), sub_out_.data(), static_cast<const float *>(layers_[il + 1].attn_norm.ptr),
-                            x_norm_.data(), cfg_.n_embd, T, cfg_.rms_eps);
-            });
-            attn_norm_ready = true;
-        } else {
-            mark(ms_norm, [&]() {
-                add_inplace(cur_.data(), sub_out_.data(), static_cast<size_t>(T) * cfg_.n_embd);
+        void add_rmsnorm_next_attn(int /*il*/, int next_il, int T_cur) const {
+            b3_cpu_prof_mark(prof, ms_norm, [&]() {
+                add_rmsnorm(self.cur_.data(), self.sub_out_.data(), static_cast<const float *>(self.layers_[next_il].attn_norm.ptr),
+                            self.x_norm_.data(), self.cfg_.n_embd, T_cur, self.cfg_.rms_eps);
             });
         }
+
+        void add_residual(int /*il*/, int T_cur) const {
+            b3_cpu_prof_mark(prof, ms_norm, [&]() {
+                add_inplace(self.cur_.data(), self.sub_out_.data(), static_cast<size_t>(T_cur) * self.cfg_.n_embd);
+            });
+        }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) const {
+            hook->on_post_layer(il, -1, self.cur_.data(), T_cur, self.cfg_.n_embd, 1, nullptr);
+        }
+    };
+
+    CpuOps ops{*this, positions, qk_nope, use_direct, prof,
+               ms_kda_proj, ms_kda_conv, ms_kda_rec, ms_kda_out,
+               ms_mla_proj, ms_mla_prep, ms_mla_attn, ms_mla_out,
+               ms_dense, ms_router, ms_moe, ms_norm};
+    run_bailingmoe3_layers(ops, cfg_, hook_, 0, cfg_.n_layers, T);
+
+    if (compute_logits && out_logits != nullptr) {
+        mark(ms_head, [&]() {
+            const float * last_h = cur_.data() + static_cast<size_t>(T - 1) * cfg_.n_embd;
+            rmsnorm(last_h, static_cast<const float *>(output_norm_.ptr), x_norm_.data(), cfg_.n_embd, 1, cfg_.rms_eps);
+            linear(pool_, output_, x_norm_.data(), nullptr, nullptr, out_logits, 1);
+        });
     }
-
-    mark(ms_head, [&]() {
-        const float * last_h = cur_.data() + static_cast<size_t>(T - 1) * cfg_.n_embd;
-        rmsnorm(last_h, static_cast<const float *>(output_norm_.ptr), x_norm_.data(), cfg_.n_embd, 1, cfg_.rms_eps);
-        linear(pool_, output_, x_norm_.data(), nullptr, nullptr, out_logits, 1);
-    });
 
     if (prof) {
         const double tot = ms_norm + ms_kda_proj + ms_kda_conv + ms_kda_rec + ms_kda_out +
@@ -517,23 +501,26 @@ void BailingMoe3CpuModel::run_forward(const int32_t * tokens, const int32_t * po
 
 void BailingMoe3CpuModel::forward(const std::vector<int32_t> & tokens,
                                   const std::vector<int32_t> & positions,
-                                  std::vector<float> & out_logits) {
+                                  std::vector<float> & out_logits,
+                                  bool compute_logits) {
     const int T = static_cast<int>(tokens.size());
     if (T <= 0 || positions.size() != tokens.size()) {
         throw std::runtime_error("BailingMoe3CpuModel::forward invalid T");
     }
-    out_logits.resize(static_cast<size_t>(cfg_.n_vocab));
-    run_forward(tokens.data(), positions.data(), T, out_logits.data());
+    if (compute_logits) {
+        out_logits.resize(static_cast<size_t>(cfg_.n_vocab));
+    }
+    run_forward(tokens.data(), positions.data(), T, compute_logits ? out_logits.data() : nullptr, compute_logits);
 }
 
 int32_t BailingMoe3CpuModel::forward_decode_greedy(int32_t token, int32_t pos) {
-    run_forward(&token, &pos, 1, logits_buf_.data());
+    run_forward(&token, &pos, 1, logits_buf_.data(), true);
     return argmax_f32(logits_buf_.data(), cfg_.n_vocab);
 }
 
 void BailingMoe3CpuModel::forward_decode_logits(int32_t token, int32_t pos, std::vector<float> & out_logits) {
     out_logits.resize(static_cast<size_t>(cfg_.n_vocab));
-    run_forward(&token, &pos, 1, out_logits.data());
+    run_forward(&token, &pos, 1, out_logits.data(), true);
 }
 
 } // namespace rookery::cpu

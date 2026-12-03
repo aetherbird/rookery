@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // for LayerHook, MtpStats
+#include "core/model_interface.h"
+#include "models/sensenova_loop_config.h"
 #include "sampler/sampler.h"
 
 #include <cublas_v2.h>
@@ -13,50 +14,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct SenseNovaLoopConfig {
-    int   n_phys               = 32;
-    int   n_visits             = 56;
-    int   n_nextn              = 1;
-
-    int   loop_start           = 4;
-    int   loop_end             = 28;
-    int   loop_count           = 2;
-
-    int   mhc_start            = 4;
-    int   mhc_end              = 28;
-    int   mhc_streams          = 2;
-    int   mhc_iterations       = 20;
-    bool  mhc_fixed_identity   = false;
-    float mhc_pre_scale        = 1.0f;
-
-    int   n_embd               = 4096;
-    int   n_ff                 = 12288;
-    int   n_vocab              = 248320;
-    int   n_head               = 16;
-    int   n_head_kv            = 4;
-    int   head_dim             = 256;
-    int   rope_dim             = 64;
-    float rope_freq_base       = 10000000.0f;
-    float rope_yarn_factor     = 2.0f;
-    int   rope_orig_ctx        = 262144;
-    float yarn_mscale          = 1.0f;
-    float rms_eps              = 1e-6f;
-
-    // GDN linear-attention dimensions
-    int   ssm_d_conv           = 4;
-    int   ssm_d_state          = 128;
-    int   ssm_n_group          = 16;   // n_k_heads
-    int   ssm_dt_rank          = 32;   // n_v_heads
-    int   ssm_d_inner          = 4096; // n_v_heads * head_v_dim
-    int   full_attn_interval   = 4;
-
-    int   max_ctx              = 131072;
-    bool  kv_q8_0              = true;
-
-    std::vector<int>  plan;         // [n_visits]: physical layer index per visit
-    std::vector<bool> phys_is_recr; // [n_phys]
-};
 
 struct SenseNovaLoopLayerWeights {
     int  device  = 0;
@@ -107,6 +64,15 @@ public:
               int max_ctx = 131072,
               bool kv_q8_0 = true,
               bool load_mtp = true);
+
+    void load(const std::string & gguf_path,
+              const std::vector<int> & gpu_ids,
+              const std::vector<float> & split_weights,
+              int max_ctx,
+              KvCacheType kv_type,
+              bool load_mtp = true) {
+        load(gguf_path, gpu_ids, split_weights, max_ctx, kv_type != KvCacheType::F16, load_mtp);
+    }
 
     void reset_state();
 

@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // for LayerHook, MtpStats
+#include "core/model_interface.h"
+#include "models/qwen35_config.h"
 #include "sampler/sampler.h"
 
 #include <cublas_v2.h>
@@ -13,42 +14,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct Qwen35Config {
-    int   n_blocks             = 41;
-    int   n_layers             = 40;
-    int   n_nextn              = 1;
-    int   n_embd               = 2048;
-    int   n_vocab              = 248320;
-    int   n_head               = 16;
-    int   n_head_kv            = 2;
-    int   head_dim             = 256;
-    int   rope_dim             = 64;
-    float rope_freq_base       = 10000000.0f;
-    float rms_eps              = 1e-6f;
-
-    // GDN linear-attention dimensions
-    int   ssm_d_conv           = 4;
-    int   ssm_d_state          = 128;
-    int   ssm_n_group          = 16;   // n_k_heads
-    int   ssm_dt_rank          = 32;   // n_v_heads
-    int   ssm_d_inner          = 4096; // n_v_heads * head_v_dim
-    int   full_attn_interval   = 4;
-
-    // MoE / Dense FFN
-    bool  is_dense             = false;
-    int   n_ff                 = 0;
-    int   n_expert             = 256;
-    int   n_expert_used        = 8;
-    int   n_ff_exp             = 512;
-    int   n_ff_shexp           = 512;
-    float expert_weights_scale = 1.0f;
-
-    int   max_ctx              = 262144;
-    bool  kv_q8_0              = true;
-
-    std::vector<bool> is_recr; // [n_layers]: true = GDN, false = Full GQA
-};
 
 struct Qwen35LayerWeights {
     int  device  = 0;
@@ -99,8 +64,17 @@ public:
               const std::vector<int> & gpu_ids,
               const std::vector<float> & split_weights,
               int max_ctx = 65536,
-              bool kv_q8_0 = true,
+              KvCacheType kv_type = KvCacheType::Q8_0,
               bool load_mtp = true);
+
+    void load(const std::string & gguf_path,
+              const std::vector<int> & gpu_ids,
+              const std::vector<float> & split_weights,
+              int max_ctx,
+              bool kv_q8_0,
+              bool load_mtp = true) {
+        load(gguf_path, gpu_ids, split_weights, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16, load_mtp);
+    }
 
     void reset_state();
 

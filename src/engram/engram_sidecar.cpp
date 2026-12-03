@@ -5,10 +5,20 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <stdexcept>
+#include <thread>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace rookery {
 
@@ -16,29 +26,7 @@ inline bool is_ws_char(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-#ifdef ROOKERY_ENABLE_CUDA
 namespace {
-
-inline void cuda_ok(cudaError_t err, const char * msg) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
-    }
-}
-
-template <typename T>
-T * dev_alloc(int dev, size_t n) {
-    cuda_ok(cudaSetDevice(dev), "engram dev_alloc setDevice");
-    T * p = nullptr;
-    cuda_ok(cudaMalloc(&p, n * sizeof(T)), "engram cudaMalloc");
-    return p;
-}
-
-template <typename T>
-T * pin_alloc(size_t n) {
-    T * p = nullptr;
-    cuda_ok(cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocDefault), "engram cudaHostAlloc");
-    return p;
-}
 
 inline uint16_t f32_to_f16_bits(float v) {
     uint32_t x;
@@ -59,8 +47,525 @@ inline uint16_t f32_to_f16_bits(float v) {
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (rounded >> 13));
 }
 
-} // namespace
+#ifdef ROOKERY_ENABLE_CUDA
+inline void cuda_ok(cudaError_t err, const char * msg) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    }
+}
+
+template <typename T>
+T * dev_alloc(int dev, size_t n) {
+    cuda_ok(cudaSetDevice(dev), "engram dev_alloc setDevice");
+    T * p = nullptr;
+    cuda_ok(cudaMalloc(&p, n * sizeof(T)), "engram cudaMalloc");
+    return p;
+}
+
+template <typename T>
+T * pin_alloc(size_t n) {
+    T * p = nullptr;
+    cuda_ok(cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocDefault), "engram cudaHostAlloc");
+    return p;
+}
 #endif
+
+} // namespace
+
+// ============================================================================
+// Portable CPU Engram Kernels (ARM64 NEON + x86_64 AVX2/FMA vectorized)
+// ============================================================================
+
+#if defined(__AVX2__) && defined(__FMA__)
+static inline float avx2_hsum_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s  = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+void engram_cpu_sub_mu_e(float * x, const float * mu_e, int T, int d_eng) {
+    if (!x || !mu_e || T <= 0 || d_eng <= 0) return;
+    for (int t = 0; t < T; ++t) {
+        float * dst = x + static_cast<size_t>(t) * d_eng;
+        int d = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; d + 8 <= d_eng; d += 8) {
+            vst1q_f32(dst + d + 0, vsubq_f32(vld1q_f32(dst + d + 0), vld1q_f32(mu_e + d + 0)));
+            vst1q_f32(dst + d + 4, vsubq_f32(vld1q_f32(dst + d + 4), vld1q_f32(mu_e + d + 4)));
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        for (; d + 16 <= d_eng; d += 16) {
+            _mm256_storeu_ps(dst + d + 0, _mm256_sub_ps(_mm256_loadu_ps(dst + d + 0), _mm256_loadu_ps(mu_e + d + 0)));
+            _mm256_storeu_ps(dst + d + 8, _mm256_sub_ps(_mm256_loadu_ps(dst + d + 8), _mm256_loadu_ps(mu_e + d + 8)));
+        }
+        for (; d + 8 <= d_eng; d += 8) {
+            _mm256_storeu_ps(dst + d, _mm256_sub_ps(_mm256_loadu_ps(dst + d), _mm256_loadu_ps(mu_e + d)));
+        }
+#endif
+        for (; d < d_eng; ++d) dst[d] -= mu_e[d];
+    }
+}
+
+void engram_cpu_matvec_f32(
+    const float * x, const float * W, float * y,
+    const EngramRuntimeParams * params,
+    int T, int M, int K) {
+
+    if (!x || !W || !y || T <= 0 || M <= 0 || K <= 0) return;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Prefill 4x4 register-tiled path when >= 4 consecutive tokens are active
+    int t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const bool all_active = (params == nullptr) ||
+            (params[t + 0].scale != 0.0f && params[t + 1].scale != 0.0f &&
+             params[t + 2].scale != 0.0f && params[t + 3].scale != 0.0f);
+        if (!all_active) {
+            for (int ti = 0; ti < 4; ++ti) {
+                if (params != nullptr && params[t + ti].scale == 0.0f) continue;
+                const float * xp = x + static_cast<size_t>(t + ti) * K;
+                float *       yp = y + static_cast<size_t>(t + ti) * M;
+                int r = 0;
+                for (; r + 4 <= M; r += 4) {
+                    const float * w0 = W + static_cast<size_t>(r + 0) * K;
+                    const float * w1 = W + static_cast<size_t>(r + 1) * K;
+                    const float * w2 = W + static_cast<size_t>(r + 2) * K;
+                    const float * w3 = W + static_cast<size_t>(r + 3) * K;
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                    int k = 0;
+                    for (; k + 4 <= K; k += 4) {
+                        const float32x4_t xv = vld1q_f32(xp + k);
+                        a0 = vfmaq_f32(a0, xv, vld1q_f32(w0 + k));
+                        a1 = vfmaq_f32(a1, xv, vld1q_f32(w1 + k));
+                        a2 = vfmaq_f32(a2, xv, vld1q_f32(w2 + k));
+                        a3 = vfmaq_f32(a3, xv, vld1q_f32(w3 + k));
+                    }
+                    float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+                    for (; k < K; ++k) {
+                        const float xv = xp[k];
+                        s0 += xv * w0[k]; s1 += xv * w1[k]; s2 += xv * w2[k]; s3 += xv * w3[k];
+                    }
+                    yp[r + 0] = s0; yp[r + 1] = s1; yp[r + 2] = s2; yp[r + 3] = s3;
+                }
+                for (; r < M; ++r) {
+                    const float * wr = W + static_cast<size_t>(r) * K;
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                    int k = 0;
+                    for (; k + 8 <= K; k += 8) {
+                        a0 = vfmaq_f32(a0, vld1q_f32(xp + k + 0), vld1q_f32(wr + k + 0));
+                        a1 = vfmaq_f32(a1, vld1q_f32(xp + k + 4), vld1q_f32(wr + k + 4));
+                    }
+                    float s = vaddvq_f32(vaddq_f32(a0, a1));
+                    for (; k < K; ++k) s += xp[k] * wr[k];
+                    yp[r] = s;
+                }
+            }
+            continue;
+        }
+
+        const float * x0 = x + static_cast<size_t>(t + 0) * K;
+        const float * x1 = x + static_cast<size_t>(t + 1) * K;
+        const float * x2 = x + static_cast<size_t>(t + 2) * K;
+        const float * x3 = x + static_cast<size_t>(t + 3) * K;
+        float * y0 = y + static_cast<size_t>(t + 0) * M;
+        float * y1 = y + static_cast<size_t>(t + 1) * M;
+        float * y2 = y + static_cast<size_t>(t + 2) * M;
+        float * y3 = y + static_cast<size_t>(t + 3) * M;
+
+        int r = 0;
+        for (; r + 4 <= M; r += 4) {
+            const float * w0 = W + static_cast<size_t>(r + 0) * K;
+            const float * w1 = W + static_cast<size_t>(r + 1) * K;
+            const float * w2 = W + static_cast<size_t>(r + 2) * K;
+            const float * w3 = W + static_cast<size_t>(r + 3) * K;
+            float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+            float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+            float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+            float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vx0 = vld1q_f32(x0 + k);
+                const float32x4_t vx1 = vld1q_f32(x1 + k);
+                const float32x4_t vx2 = vld1q_f32(x2 + k);
+                const float32x4_t vx3 = vld1q_f32(x3 + k);
+                const float32x4_t vw0 = vld1q_f32(w0 + k);
+                const float32x4_t vw1 = vld1q_f32(w1 + k);
+                const float32x4_t vw2 = vld1q_f32(w2 + k);
+                const float32x4_t vw3 = vld1q_f32(w3 + k);
+                c00 = vfmaq_f32(c00, vw0, vx0); c01 = vfmaq_f32(c01, vw0, vx1); c02 = vfmaq_f32(c02, vw0, vx2); c03 = vfmaq_f32(c03, vw0, vx3);
+                c10 = vfmaq_f32(c10, vw1, vx0); c11 = vfmaq_f32(c11, vw1, vx1); c12 = vfmaq_f32(c12, vw1, vx2); c13 = vfmaq_f32(c13, vw1, vx3);
+                c20 = vfmaq_f32(c20, vw2, vx0); c21 = vfmaq_f32(c21, vw2, vx1); c22 = vfmaq_f32(c22, vw2, vx2); c23 = vfmaq_f32(c23, vw2, vx3);
+                c30 = vfmaq_f32(c30, vw3, vx0); c31 = vfmaq_f32(c31, vw3, vx1); c32 = vfmaq_f32(c32, vw3, vx2); c33 = vfmaq_f32(c33, vw3, vx3);
+            }
+            float32x4_t r0 = vpaddq_f32(vpaddq_f32(c00, c10), vpaddq_f32(c20, c30));
+            float32x4_t r1 = vpaddq_f32(vpaddq_f32(c01, c11), vpaddq_f32(c21, c31));
+            float32x4_t r2 = vpaddq_f32(vpaddq_f32(c02, c12), vpaddq_f32(c22, c32));
+            float32x4_t r3 = vpaddq_f32(vpaddq_f32(c03, c13), vpaddq_f32(c23, c33));
+            vst1q_f32(y0 + r, r0);
+            vst1q_f32(y1 + r, r1);
+            vst1q_f32(y2 + r, r2);
+            vst1q_f32(y3 + r, r3);
+            for (; k < K; ++k) {
+                const float wv0 = w0[k], wv1 = w1[k], wv2 = w2[k], wv3 = w3[k];
+                y0[r + 0] += wv0 * x0[k]; y0[r + 1] += wv1 * x0[k]; y0[r + 2] += wv2 * x0[k]; y0[r + 3] += wv3 * x0[k];
+                y1[r + 0] += wv0 * x1[k]; y1[r + 1] += wv1 * x1[k]; y1[r + 2] += wv2 * x1[k]; y1[r + 3] += wv3 * x1[k];
+                y2[r + 0] += wv0 * x2[k]; y2[r + 1] += wv1 * x2[k]; y2[r + 2] += wv2 * x2[k]; y2[r + 3] += wv3 * x2[k];
+                y3[r + 0] += wv0 * x3[k]; y3[r + 1] += wv1 * x3[k]; y3[r + 2] += wv2 * x3[k]; y3[r + 3] += wv3 * x3[k];
+            }
+        }
+        for (; r < M; ++r) {
+            const float * wr = W + static_cast<size_t>(r) * K;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t wv = vld1q_f32(wr + k);
+                a0 = vfmaq_f32(a0, wv, vld1q_f32(x0 + k));
+                a1 = vfmaq_f32(a1, wv, vld1q_f32(x1 + k));
+                a2 = vfmaq_f32(a2, wv, vld1q_f32(x2 + k));
+                a3 = vfmaq_f32(a3, wv, vld1q_f32(x3 + k));
+            }
+            float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+            for (; k < K; ++k) {
+                const float wv = wr[k];
+                s0 += wv * x0[k]; s1 += wv * x1[k]; s2 += wv * x2[k]; s3 += wv * x3[k];
+            }
+            y0[r] = s0; y1[r] = s1; y2[r] = s2; y3[r] = s3;
+        }
+    }
+    for (; t < T; ++t) {
+        if (params != nullptr && params[t].scale == 0.0f) continue;
+        const float * xp = x + static_cast<size_t>(t) * K;
+        float *       yp = y + static_cast<size_t>(t) * M;
+        int r = 0;
+        for (; r + 4 <= M; r += 4) {
+            const float * w0 = W + static_cast<size_t>(r + 0) * K;
+            const float * w1 = W + static_cast<size_t>(r + 1) * K;
+            const float * w2 = W + static_cast<size_t>(r + 2) * K;
+            const float * w3 = W + static_cast<size_t>(r + 3) * K;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t xv = vld1q_f32(xp + k);
+                a0 = vfmaq_f32(a0, xv, vld1q_f32(w0 + k));
+                a1 = vfmaq_f32(a1, xv, vld1q_f32(w1 + k));
+                a2 = vfmaq_f32(a2, xv, vld1q_f32(w2 + k));
+                a3 = vfmaq_f32(a3, xv, vld1q_f32(w3 + k));
+            }
+            float32x4_t res = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+            vst1q_f32(yp + r, res);
+            for (; k < K; ++k) {
+                const float xv = xp[k];
+                yp[r + 0] += xv * w0[k]; yp[r + 1] += xv * w1[k];
+                yp[r + 2] += xv * w2[k]; yp[r + 3] += xv * w3[k];
+            }
+        }
+        for (; r < M; ++r) {
+            const float * wr = W + static_cast<size_t>(r) * K;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                a0 = vfmaq_f32(a0, vld1q_f32(xp + k + 0), vld1q_f32(wr + k + 0));
+                a1 = vfmaq_f32(a1, vld1q_f32(xp + k + 4), vld1q_f32(wr + k + 4));
+            }
+            float s = vaddvq_f32(vaddq_f32(a0, a1));
+            for (; k < K; ++k) s += xp[k] * wr[k];
+            yp[r] = s;
+        }
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    // Haswell-clean AVX2/FMA path: 4-row x 2-token prefill microkernel (11 YMMs -> zero spills)
+    // and 4-row decode microkernel, with per-token scale==0 early skip.
+    auto matvec_1tok = [&](const float * xp, float * yp) {
+        int r = 0;
+        for (; r + 4 <= M; r += 4) {
+            const float * w0 = W + static_cast<size_t>(r + 0) * K;
+            const float * w1 = W + static_cast<size_t>(r + 1) * K;
+            const float * w2 = W + static_cast<size_t>(r + 2) * K;
+            const float * w3 = W + static_cast<size_t>(r + 3) * K;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 xv = _mm256_loadu_ps(xp + k);
+                a0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w0 + k), a0);
+                a1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w1 + k), a1);
+                a2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w2 + k), a2);
+                a3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w3 + k), a3);
+            }
+            float s0 = avx2_hsum_ps(a0), s1 = avx2_hsum_ps(a1);
+            float s2 = avx2_hsum_ps(a2), s3 = avx2_hsum_ps(a3);
+            for (; k < K; ++k) {
+                const float xv = xp[k];
+                s0 += xv * w0[k]; s1 += xv * w1[k]; s2 += xv * w2[k]; s3 += xv * w3[k];
+            }
+            yp[r + 0] = s0; yp[r + 1] = s1; yp[r + 2] = s2; yp[r + 3] = s3;
+        }
+        for (; r < M; ++r) {
+            const float * wr = W + static_cast<size_t>(r) * K;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 16 <= K; k += 16) {
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + k + 0), _mm256_loadu_ps(wr + k + 0), a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + k + 8), _mm256_loadu_ps(wr + k + 8), a1);
+            }
+            for (; k + 8 <= K; k += 8) {
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + k), _mm256_loadu_ps(wr + k), a0);
+            }
+            float s = avx2_hsum_ps(_mm256_add_ps(a0, a1));
+            for (; k < K; ++k) s += xp[k] * wr[k];
+            yp[r] = s;
+        }
+    };
+
+    int t = 0;
+    for (; t + 2 <= T; t += 2) {
+        const bool a0_act = (params == nullptr) || (params[t + 0].scale != 0.0f);
+        const bool a1_act = (params == nullptr) || (params[t + 1].scale != 0.0f);
+        if (!(a0_act && a1_act)) {
+            if (a0_act) matvec_1tok(x + static_cast<size_t>(t + 0) * K, y + static_cast<size_t>(t + 0) * M);
+            if (a1_act) matvec_1tok(x + static_cast<size_t>(t + 1) * K, y + static_cast<size_t>(t + 1) * M);
+            continue;
+        }
+        const float * x0 = x + static_cast<size_t>(t + 0) * K;
+        const float * x1 = x + static_cast<size_t>(t + 1) * K;
+        float *       y0 = y + static_cast<size_t>(t + 0) * M;
+        float *       y1 = y + static_cast<size_t>(t + 1) * M;
+        int r = 0;
+        for (; r + 4 <= M; r += 4) {
+            const float * w0 = W + static_cast<size_t>(r + 0) * K;
+            const float * w1 = W + static_cast<size_t>(r + 1) * K;
+            const float * w2 = W + static_cast<size_t>(r + 2) * K;
+            const float * w3 = W + static_cast<size_t>(r + 3) * K;
+            __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+            __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+            __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+            __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vx0 = _mm256_loadu_ps(x0 + k);
+                const __m256 vx1 = _mm256_loadu_ps(x1 + k);
+                const __m256 vw0 = _mm256_loadu_ps(w0 + k);
+                c00 = _mm256_fmadd_ps(vw0, vx0, c00); c01 = _mm256_fmadd_ps(vw0, vx1, c01);
+                const __m256 vw1 = _mm256_loadu_ps(w1 + k);
+                c10 = _mm256_fmadd_ps(vw1, vx0, c10); c11 = _mm256_fmadd_ps(vw1, vx1, c11);
+                const __m256 vw2 = _mm256_loadu_ps(w2 + k);
+                c20 = _mm256_fmadd_ps(vw2, vx0, c20); c21 = _mm256_fmadd_ps(vw2, vx1, c21);
+                const __m256 vw3 = _mm256_loadu_ps(w3 + k);
+                c30 = _mm256_fmadd_ps(vw3, vx0, c30); c31 = _mm256_fmadd_ps(vw3, vx1, c31);
+            }
+            float s00 = avx2_hsum_ps(c00), s01 = avx2_hsum_ps(c01);
+            float s10 = avx2_hsum_ps(c10), s11 = avx2_hsum_ps(c11);
+            float s20 = avx2_hsum_ps(c20), s21 = avx2_hsum_ps(c21);
+            float s30 = avx2_hsum_ps(c30), s31 = avx2_hsum_ps(c31);
+            for (; k < K; ++k) {
+                const float xv0 = x0[k], xv1 = x1[k];
+                const float wv0 = w0[k], wv1 = w1[k], wv2 = w2[k], wv3 = w3[k];
+                s00 += wv0 * xv0; s01 += wv0 * xv1;
+                s10 += wv1 * xv0; s11 += wv1 * xv1;
+                s20 += wv2 * xv0; s21 += wv2 * xv1;
+                s30 += wv3 * xv0; s31 += wv3 * xv1;
+            }
+            y0[r + 0] = s00; y0[r + 1] = s10; y0[r + 2] = s20; y0[r + 3] = s30;
+            y1[r + 0] = s01; y1[r + 1] = s11; y1[r + 2] = s21; y1[r + 3] = s31;
+        }
+        for (; r < M; ++r) {
+            const float * wr = W + static_cast<size_t>(r) * K;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vw = _mm256_loadu_ps(wr + k);
+                a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x0 + k), a0);
+                a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x1 + k), a1);
+            }
+            float s0 = avx2_hsum_ps(a0), s1 = avx2_hsum_ps(a1);
+            for (; k < K; ++k) {
+                const float wv = wr[k];
+                s0 += wv * x0[k]; s1 += wv * x1[k];
+            }
+            y0[r] = s0; y1[r] = s1;
+        }
+    }
+    for (; t < T; ++t) {
+        if (params != nullptr && params[t].scale == 0.0f) continue;
+        matvec_1tok(x + static_cast<size_t>(t) * K, y + static_cast<size_t>(t) * M);
+    }
+#else
+    // Portable scalar path
+    for (int t = 0; t < T; ++t) {
+        if (params != nullptr && params[t].scale == 0.0f) continue;
+        const float * xp = x + static_cast<size_t>(t) * K;
+        float *       yp = y + static_cast<size_t>(t) * M;
+        for (int r = 0; r < M; ++r) {
+            const float * wr = W + static_cast<size_t>(r) * K;
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) acc += xp[k] * wr[k];
+            yp[r] = acc;
+        }
+    }
+#endif
+}
+
+void engram_cpu_gated_inject(
+    float * inpL, const float * val, const float * key, const float * gate_w,
+    const EngramRuntimeParams * params,
+    int T, int d_host, int hc, float rms_eps) {
+
+    if (!inpL || !val || !params || T <= 0 || d_host <= 0 || hc <= 0) return;
+    const float inv_d      = 1.0f / static_cast<float>(d_host);
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d_host));
+    const bool  need_gate  = (key != nullptr);
+
+    auto sum_sq = [&](const float * p) -> float {
+        float ss = 0.0f;
+        int d = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        for (; d + 8 <= d_host; d += 8) {
+            const float32x4_t v0 = vld1q_f32(p + d + 0);
+            const float32x4_t v1 = vld1q_f32(p + d + 4);
+            a0 = vfmaq_f32(a0, v0, v0);
+            a1 = vfmaq_f32(a1, v1, v1);
+        }
+        ss = vaddvq_f32(vaddq_f32(a0, a1));
+#elif defined(__AVX2__) && defined(__FMA__)
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (; d + 16 <= d_host; d += 16) {
+            const __m256 v0 = _mm256_loadu_ps(p + d + 0);
+            const __m256 v1 = _mm256_loadu_ps(p + d + 8);
+            a0 = _mm256_fmadd_ps(v0, v0, a0);
+            a1 = _mm256_fmadd_ps(v1, v1, a1);
+        }
+        for (; d + 8 <= d_host; d += 8) {
+            const __m256 v0 = _mm256_loadu_ps(p + d);
+            a0 = _mm256_fmadd_ps(v0, v0, a0);
+        }
+        ss = avx2_hsum_ps(_mm256_add_ps(a0, a1));
+#endif
+        for (; d < d_host; ++d) ss += p[d] * p[d];
+        return ss;
+    };
+
+    for (int t = 0; t < T; ++t) {
+        const EngramRuntimeParams p = params[t];
+        if (p.scale == 0.0f) continue;
+
+        const bool need_clip = (p.delta_clip_ratio > 0.0f);
+        const float * v = val + static_cast<size_t>(t) * d_host;
+        const float * k = need_gate ? (key + static_cast<size_t>(t) * d_host) : nullptr;
+
+        const float inv_k = need_gate ? (1.0f / std::sqrt(sum_sq(k) * inv_d + rms_eps)) : 0.0f;
+        const float v_rms = need_clip ? std::sqrt(sum_sq(v) * inv_d + rms_eps) : 0.0f;
+
+        for (int s = 0; s < hc; ++s) {
+            float * h = inpL + (static_cast<size_t>(t) * hc + s) * d_host;
+            float g = p.scale;
+
+            if (need_gate || need_clip) {
+                const float h_ss = sum_sq(h);
+                if (need_gate) {
+                    const float inv_h = 1.0f / std::sqrt(h_ss * inv_d + rms_eps);
+                    const float * gw  = gate_w ? (gate_w + static_cast<size_t>(s) * d_host) : nullptr;
+                    float dot = 0.0f;
+                    int d = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                    if (gw) {
+                        for (; d + 8 <= d_host; d += 8) {
+                            a0 = vfmaq_f32(a0, vmulq_f32(vld1q_f32(h + d + 0), vld1q_f32(k + d + 0)), vld1q_f32(gw + d + 0));
+                            a1 = vfmaq_f32(a1, vmulq_f32(vld1q_f32(h + d + 4), vld1q_f32(k + d + 4)), vld1q_f32(gw + d + 4));
+                        }
+                    } else {
+                        for (; d + 8 <= d_host; d += 8) {
+                            a0 = vfmaq_f32(a0, vld1q_f32(h + d + 0), vld1q_f32(k + d + 0));
+                            a1 = vfmaq_f32(a1, vld1q_f32(h + d + 4), vld1q_f32(k + d + 4));
+                        }
+                    }
+                    dot = vaddvq_f32(vaddq_f32(a0, a1));
+#elif defined(__AVX2__) && defined(__FMA__)
+                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                    if (gw) {
+                        for (; d + 16 <= d_host; d += 16) {
+                            a0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(h + d + 0), _mm256_loadu_ps(k + d + 0)), _mm256_loadu_ps(gw + d + 0), a0);
+                            a1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(h + d + 8), _mm256_loadu_ps(k + d + 8)), _mm256_loadu_ps(gw + d + 8), a1);
+                        }
+                        for (; d + 8 <= d_host; d += 8) {
+                            a0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(h + d), _mm256_loadu_ps(k + d)), _mm256_loadu_ps(gw + d), a0);
+                        }
+                    } else {
+                        for (; d + 16 <= d_host; d += 16) {
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(h + d + 0), _mm256_loadu_ps(k + d + 0), a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(h + d + 8), _mm256_loadu_ps(k + d + 8), a1);
+                        }
+                        for (; d + 8 <= d_host; d += 8) {
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(h + d), _mm256_loadu_ps(k + d), a0);
+                        }
+                    }
+                    dot = avx2_hsum_ps(_mm256_add_ps(a0, a1));
+#endif
+                    if (gw) {
+                        for (; d < d_host; ++d) dot += h[d] * k[d] * gw[d];
+                    } else {
+                        for (; d < d_host; ++d) dot += h[d] * k[d];
+                    }
+                    dot *= (inv_h * inv_k);
+                    const float scaled = dot * inv_sqrt_d;
+                    const float mag    = std::sqrt(std::max(std::fabs(scaled), 1e-6f));
+                    const float sgn    = (scaled >= 0.0f) ? 1.0f : -1.0f;
+                    const float sig    = 1.0f / (1.0f + std::exp(-(sgn * mag + p.gate_bias)));
+                    g = p.scale * sig;
+                }
+                if (need_clip) {
+                    const float h_rms = std::sqrt(h_ss * inv_d + rms_eps);
+                    const float max_g = p.delta_clip_ratio * h_rms / std::max(v_rms, 1e-6f);
+                    if (std::fabs(g) > max_g) g = std::copysign(max_g, g);
+                }
+            }
+
+            int d = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            const float32x4_t vg = vdupq_n_f32(g);
+            for (; d + 8 <= d_host; d += 8) {
+                vst1q_f32(h + d + 0, vfmaq_f32(vld1q_f32(h + d + 0), vld1q_f32(v + d + 0), vg));
+                vst1q_f32(h + d + 4, vfmaq_f32(vld1q_f32(h + d + 4), vld1q_f32(v + d + 4), vg));
+            }
+#elif defined(__AVX2__) && defined(__FMA__)
+            const __m256 vg = _mm256_set1_ps(g);
+            for (; d + 16 <= d_host; d += 16) {
+                _mm256_storeu_ps(h + d + 0, _mm256_fmadd_ps(_mm256_loadu_ps(v + d + 0), vg, _mm256_loadu_ps(h + d + 0)));
+                _mm256_storeu_ps(h + d + 8, _mm256_fmadd_ps(_mm256_loadu_ps(v + d + 8), vg, _mm256_loadu_ps(h + d + 8)));
+            }
+            for (; d + 8 <= d_host; d += 8) {
+                _mm256_storeu_ps(h + d, _mm256_fmadd_ps(_mm256_loadu_ps(v + d), vg, _mm256_loadu_ps(h + d)));
+            }
+#endif
+            for (; d < d_host; ++d) h[d] += g * v[d];
+        }
+    }
+}
+
+void engram_cpu_mean_streams(const float * inpL, float * out, int T, int d_host, int hc) {
+    if (!inpL || !out || T <= 0 || d_host <= 0 || hc <= 0) return;
+    if (hc == 1) {
+        std::memcpy(out, inpL, static_cast<size_t>(T) * d_host * sizeof(float));
+        return;
+    }
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int t = 0; t < T; ++t) {
+        float * dst = out + static_cast<size_t>(t) * d_host;
+        std::memcpy(dst, inpL + static_cast<size_t>(t) * hc * d_host, static_cast<size_t>(d_host) * sizeof(float));
+        for (int s = 1; s < hc; ++s) {
+            const float * src = inpL + (static_cast<size_t>(t) * hc + s) * d_host;
+            for (int d = 0; d < d_host; ++d) dst[d] += src[d];
+        }
+        for (int d = 0; d < d_host; ++d) dst[d] *= inv_hc;
+    }
+}
 
 // Find the LATEST BPE pre-tokenizer-safe cut offset in [min_cut, max_cut] so encoding text[cut:]
 // produces exact suffix token IDs identical to encoding full text[0:].
@@ -132,6 +637,8 @@ EngramAdapterManifest validate_rkad_v3_manifest(
     m.host_hc_mult         = j.value("host_hc_mult", 0);
     m.default_gate_bias    = j.value("default_gate_bias", 0.0f);
     m.calibration          = j.value("calibration", "");
+    m.rkex_id              = j.value("rkex_id", j.value("rkex_fingerprint", j.value("rkex", "")));
+    m.rkim_id              = j.value("rkim_id", j.value("rkim_fingerprint", j.value("rkim", "")));
 
     if (m.schema.rfind("rookery.engram.adapter.v3", 0) != 0) {
         throw std::runtime_error("RKAD v3 unsupported manifest schema: '" + m.schema + "'");
@@ -184,15 +691,185 @@ EngramAdapterManifest validate_rkad_v3_manifest(
     return m;
 }
 
-#ifdef ROOKERY_ENABLE_CUDA
+struct EngramSidecar::AsyncGatherWorker {
+    EngramSidecar * owner = nullptr;
+    std::mutex mtx;
+    std::condition_variable cv_start;
+    std::condition_variable cv_hook;
+    std::condition_variable cv_done;
+    std::thread th;
+    bool stop = false;
+    uint64_t gen = 0;
+
+    explicit AsyncGatherWorker(EngramSidecar * o) : owner(o) {
+        th = std::thread([this]() { run_loop(); });
+    }
+
+    ~AsyncGatherWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_start.notify_one();
+        if (th.joinable()) th.join();
+    }
+
+    void run_loop() {
+        uint64_t my_gen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_start.wait(lk, [&]() { return stop || gen != my_gen; });
+                if (stop) return;
+                my_gen = gen;
+            }
+            const int T = owner->async_pending_T_;
+            double total_gather_us = 0.0;
+            double total_h2d_us    = 0.0;
+            // Issue batched async OS NVMe prefetch for ALL active hooks up front on the background thread
+            // so prepare_step() never blocks on io_uring_enter / process_madvise!
+            for (int hi : owner->hook_order_) {
+                if (owner->async_hook_state_[hi] >= 2) {
+                    owner->table_.prefetch_rows(owner->scratch_hook_rows_[hi].data(),
+                                                static_cast<int>(owner->scratch_hook_rows_[hi].size()));
+                }
+            }
+            for (int hi : owner->hook_order_) {
+                const uint8_t st = owner->async_hook_state_[hi];
+                if (st != 0) {
+                    owner->execute_hook_gather_and_h2d(static_cast<size_t>(hi), T, st, total_gather_us, total_h2d_us);
+                }
+                owner->hook_ready_[hi].store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                }
+                cv_hook.notify_all();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                owner->async_last_gather_us_ = total_gather_us;
+                owner->async_last_h2d_us_    = total_h2d_us;
+                owner->async_job_active_.store(false, std::memory_order_release);
+            }
+            cv_hook.notify_all();
+            cv_done.notify_all();
+        }
+    }
+};
+
+EngramSidecar::EngramSidecar() = default;
+
 EngramSidecar::~EngramSidecar() {
+    flush_async();
+    async_worker_.reset();
     close_calibration_dump();
     close_tail_ce_dump();
     free_gpu_buffers();
 }
 
+void EngramSidecar::set_async_overlap_mode(int mode) {
+    flush_async();
+    async_overlap_mode_ = (mode < 0) ? -1 : (mode == 0 ? 0 : 1);
+}
+
+void EngramSidecar::fold_async_stats_if_done() {
+    if (async_stats_pending_ && !async_job_active_.load(std::memory_order_acquire)) {
+        prof_.gather_dequant_us += async_last_gather_us_;
+        prof_.h2d_submit_us     += async_last_h2d_us_;
+        async_last_gather_us_    = 0.0;
+        async_last_h2d_us_       = 0.0;
+        async_stats_pending_     = false;
+    }
+}
+
+void EngramSidecar::flush_async() {
+    if (async_job_active_.load(std::memory_order_acquire) && async_worker_) {
+        std::unique_lock<std::mutex> lk(async_worker_->mtx);
+        async_worker_->cv_done.wait(lk, [&]() {
+            return !async_job_active_.load(std::memory_order_acquire);
+        });
+    }
+    fold_async_stats_if_done();
+}
+
+void EngramSidecar::execute_hook_gather_and_h2d(size_t hi, int T, uint8_t state,
+                                                double & gather_us, double & h2d_us) {
+    auto & hk = hooks_[hi];
+    const int d_eng = table_.cfg().engram_dim();
+    if (state >= 2) {
+        const auto tg0 = std::chrono::steady_clock::now();
+        float * eng_buf = hk.engram_host_buf();
+        table_.gather_dequant_f32(scratch_hook_rows_[hi].data(), scratch_hook_valid_[hi].data(), T, eng_buf);
+        // Never subtract mu_E when dumping calibration vectors (prevents double-centering!)
+        if (!hk.h_mu_e.empty() && dump_fp_ == nullptr && ce_fp_ == nullptr) {
+            engram_cpu_sub_mu_e(eng_buf, hk.h_mu_e.data(), T, d_eng);
+        }
+        const auto tg1 = std::chrono::steady_clock::now();
+        gather_us += std::chrono::duration<double, std::micro>(tg1 - tg0).count();
+    }
+#ifdef ROOKERY_ENABLE_CUDA
+    if (!hk.is_cpu() && state >= 1) {
+        const auto th0 = std::chrono::steady_clock::now();
+        cuda_ok(cudaSetDevice(hk.device), "engram async upload setDevice");
+        cuda_ok(cudaMemcpyAsync(hk.d_params, hk.h_params_pin,
+                                static_cast<size_t>(T) * sizeof(EngramRuntimeParams),
+                                cudaMemcpyHostToDevice, hk.h2d_stream),
+                "engram async params H2D");
+        if (state >= 2) {
+            cuda_ok(cudaMemcpyAsync(hk.d_engram_in, hk.h_engram_pin,
+                                    static_cast<size_t>(T) * d_eng * sizeof(float),
+                                    cudaMemcpyHostToDevice, hk.h2d_stream),
+                    "engram async H2D copy");
+        }
+        cuda_ok(cudaStreamSynchronize(hk.h2d_stream), "engram async h2d sync");
+        const auto th1 = std::chrono::steady_clock::now();
+        h2d_us += std::chrono::duration<double, std::micro>(th1 - th0).count();
+    }
+#else
+    (void) h2d_us;
+#endif
+}
+
+void EngramSidecar::launch_async_gather(int T) {
+    if (!async_worker_) {
+        async_worker_ = std::make_unique<AsyncGatherWorker>(this);
+    }
+    async_pending_T_      = T;
+    async_last_gather_us_ = 0.0;
+    async_last_h2d_us_    = 0.0;
+    async_stats_pending_  = true;
+    for (size_t i = 0; i < hook_ready_n_; ++i) {
+        hook_ready_[i].store(async_hook_state_[i] == 0, std::memory_order_relaxed);
+    }
+    {
+        std::lock_guard<std::mutex> lk(async_worker_->mtx);
+        async_job_active_.store(true, std::memory_order_release);
+        ++async_worker_->gen;
+    }
+    async_worker_->cv_start.notify_one();
+    prof_.async_steps += 1;
+}
+
+void EngramSidecar::wait_for_hook_ready(int hi) {
+    if (!async_worker_ || hi < 0 || static_cast<size_t>(hi) >= hook_ready_n_) return;
+    if (hook_ready_[hi].load(std::memory_order_acquire)) return;
+    const auto tw0 = std::chrono::steady_clock::now();
+    {
+        std::unique_lock<std::mutex> lk(async_worker_->mtx);
+        async_worker_->cv_hook.wait(lk, [&]() {
+            return hook_ready_[hi].load(std::memory_order_acquire) ||
+                   !async_job_active_.load(std::memory_order_acquire);
+        });
+    }
+    const auto tw1 = std::chrono::steady_clock::now();
+    prof_.async_wait_us += std::chrono::duration<double, std::micro>(tw1 - tw0).count();
+}
+
 void EngramSidecar::free_gpu_buffers() noexcept {
+    flush_async();
+#ifdef ROOKERY_ENABLE_CUDA
     for (auto & hk : hooks_) {
+        if (hk.is_cpu()) continue;
         cudaSetDevice(hk.device);
         auto freep = [](void * p) { if (p) cudaFree(p); };
         freep(hk.d_Av);
@@ -212,6 +889,7 @@ void EngramSidecar::free_gpu_buffers() noexcept {
         if (hk.ev_start) cudaEventDestroy(hk.ev_start);
         if (hk.ev_stop)  cudaEventDestroy(hk.ev_stop);
     }
+#endif
     hooks_.clear();
     layer_to_hook_.clear();
 }
@@ -239,6 +917,12 @@ void EngramSidecar::init(const std::string & engram_path,
     seq_states_.clear();
 
     table_.open(engram_path);
+    same_tokenizer_ = (host_tok_ != nullptr && table_.has_tokenizer() &&
+                       host_tok_->matches_vocab(table_.tokenizer()));
+    if (same_tokenizer_) {
+        std::printf("  [EngramSidecar] Identical host/table vocab (%zu tokens) -> O(1) direct token-ID passthrough enabled!\n",
+                    host_tok_->vocab_size());
+    }
     layer_to_hook_.assign(layer_to_device.size(), -1);
 
     if (!adapter_path.empty()) {
@@ -250,36 +934,69 @@ void EngramSidecar::init(const std::string & engram_path,
         init_zero_shot_projection(layer_to_device, override_host_layers);
     }
 
-    // Allocate fixed-address pinned host + device staging buffers (100% CUDA-Graph compatible!)
+    // Allocate staging/scratch buffers: CPU vectors for device < 0, fixed-address pinned+device for GPU
     const int d_eng = table_.cfg().engram_dim();
     for (size_t i = 0; i < hooks_.size(); ++i) {
         auto & hk = hooks_[i];
-        hk.h_engram_pin = pin_alloc<float>(static_cast<size_t>(max_batch_) * d_eng);
-        hk.d_engram_in  = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_eng);
-        hk.h_params_pin = pin_alloc<EngramRuntimeParams>(static_cast<size_t>(max_batch_));
-        hk.d_params     = dev_alloc<EngramRuntimeParams>(hk.device, static_cast<size_t>(max_batch_));
-        hk.d_mid        = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * std::max(hk.rank, 1));
-        hk.d_val        = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_host_);
-        if (hk.d_Ak != nullptr) {
-            hk.d_key = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_host_);
+        if (hk.is_cpu()) {
+            hk.ensure_cpu_batch(max_batch_, d_eng, d_host_);
+            std::fill(hk.h_engram_cpu.begin(), hk.h_engram_cpu.end(), 0.0f);
+            std::fill(hk.h_params_cpu.begin(), hk.h_params_cpu.end(), EngramRuntimeParams{0.0f, 0.0f, 0.0f, 0.0f});
         }
-        hk.d_hmean = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_host_);
-        cuda_ok(cudaSetDevice(hk.device), "engram memset setDevice");
-        cuda_ok(cudaStreamCreateWithFlags(&hk.h2d_stream, cudaStreamNonBlocking), "engram h2d stream");
-        cuda_ok(cudaEventCreate(&hk.ev_start), "engram event start");
-        cuda_ok(cudaEventCreate(&hk.ev_stop),  "engram event stop");
-        cuda_ok(cudaMemset(hk.d_engram_in, 0, static_cast<size_t>(max_batch_) * d_eng * sizeof(float)), "engram memset");
-        for (int t = 0; t < max_batch_; ++t) {
-            hk.h_params_pin[t] = EngramRuntimeParams{0.0f, 0.0f, 0.0f, 0.0f};
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            hk.h_engram_pin = pin_alloc<float>(static_cast<size_t>(max_batch_) * d_eng);
+            hk.d_engram_in  = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_eng);
+            hk.h_params_pin = pin_alloc<EngramRuntimeParams>(static_cast<size_t>(max_batch_));
+            hk.d_params     = dev_alloc<EngramRuntimeParams>(hk.device, static_cast<size_t>(max_batch_));
+            hk.d_mid        = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * std::max(hk.rank, 1));
+            hk.d_val        = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_host_);
+            if (hk.d_Ak != nullptr) {
+                hk.d_key = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_host_);
+            }
+            hk.d_hmean = dev_alloc<float>(hk.device, static_cast<size_t>(max_batch_) * d_host_);
+            cuda_ok(cudaSetDevice(hk.device), "engram memset setDevice");
+            cuda_ok(cudaStreamCreateWithFlags(&hk.h2d_stream, cudaStreamNonBlocking), "engram h2d stream");
+            cuda_ok(cudaEventCreate(&hk.ev_start), "engram event start");
+            cuda_ok(cudaEventCreate(&hk.ev_stop),  "engram event stop");
+            cuda_ok(cudaMemset(hk.d_engram_in, 0, static_cast<size_t>(max_batch_) * d_eng * sizeof(float)), "engram memset");
+            for (int t = 0; t < max_batch_; ++t) {
+                hk.h_params_pin[t] = EngramRuntimeParams{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+            cuda_ok(cudaMemcpy(hk.d_params, hk.h_params_pin,
+                               static_cast<size_t>(max_batch_) * sizeof(EngramRuntimeParams),
+                               cudaMemcpyHostToDevice), "engram params init");
         }
-        cuda_ok(cudaMemcpy(hk.d_params, hk.h_params_pin,
-                           static_cast<size_t>(max_batch_) * sizeof(EngramRuntimeParams),
-                           cudaMemcpyHostToDevice), "engram params init");
+#endif
         layer_to_hook_[hk.target_host_layer] = static_cast<int>(i);
     }
 
     scratch_hook_rows_.resize(hooks_.size());
     scratch_hook_valid_.resize(hooks_.size());
+
+    // Build ascending host-layer execution order for progressive per-hook async completion
+    hook_order_.resize(hooks_.size());
+    for (size_t i = 0; i < hooks_.size(); ++i) hook_order_[i] = static_cast<int>(i);
+    std::sort(hook_order_.begin(), hook_order_.end(), [&](int a, int b) {
+        return hooks_[a].target_host_layer < hooks_[b].target_host_layer;
+    });
+    hook_ready_n_ = hooks_.size();
+    hook_ready_   = std::make_unique<std::atomic<bool>[]>(std::max<size_t>(1, hook_ready_n_));
+    for (size_t i = 0; i < std::max<size_t>(1, hook_ready_n_); ++i) {
+        hook_ready_[i].store(true, std::memory_order_relaxed);
+    }
+    async_hook_state_.assign(hooks_.size(), 0);
+    if (const char * ev = std::getenv("ROOKERY_ENGRAM_ASYNC_OVERLAP")) {
+        if (std::strcmp(ev, "0") == 0 || std::strcmp(ev, "off") == 0 || std::strcmp(ev, "false") == 0) {
+            async_overlap_mode_ = 0;
+        } else if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 || std::strcmp(ev, "true") == 0) {
+            async_overlap_mode_ = 1;
+        } else {
+            async_overlap_mode_ = -1;
+        }
+    } else {
+        async_overlap_mode_ = -1;
+    }
 
     std::printf("EngramSidecar attached: %zu hook(s), d_engram=%d -> d_host=%d, global_scale=%.4f, gate_bias=%.3f, mode=%s (RKAD v%u%s)\n",
                 hooks_.size(), d_eng, d_host_, default_params_.scale, default_params_.gate_bias,
@@ -287,11 +1004,110 @@ void EngramSidecar::init(const std::string & engram_path,
                 manifest_.format_version,
                 manifest_.calibration.empty() ? "" : (", " + manifest_.calibration).c_str());
     for (size_t i = 0; i < hooks_.size(); ++i) {
-        std::printf("  hook[%zu]: engram_layer=%d -> host_layer=%d (GPU%d, rank=%d, gated=%s, centered=%s, scale=%.4f, clip=%.3f)\n",
-                    i, hooks_[i].src_engram_layer, hooks_[i].target_host_layer, hooks_[i].device,
-                    hooks_[i].rank, hooks_[i].d_Ak ? "yes" : "no",
-                    hooks_[i].h_mu_e.empty() ? "no" : "yes",
-                    hooks_[i].scale, hooks_[i].default_delta_clip);
+        if (hooks_[i].is_cpu()) {
+            std::printf("  hook[%zu]: engram_layer=%d -> host_layer=%d (CPU, rank=%d, gated=%s, centered=%s, scale=%.4f, clip=%.3f)\n",
+                        i, hooks_[i].src_engram_layer, hooks_[i].target_host_layer,
+                        hooks_[i].rank, hooks_[i].has_gate() ? "yes" : "no",
+                        hooks_[i].h_mu_e.empty() ? "no" : "yes",
+                        hooks_[i].scale, hooks_[i].default_delta_clip);
+        } else {
+            std::printf("  hook[%zu]: engram_layer=%d -> host_layer=%d (GPU%d, rank=%d, gated=%s, centered=%s, scale=%.4f, clip=%.3f)\n",
+                        i, hooks_[i].src_engram_layer, hooks_[i].target_host_layer, hooks_[i].device,
+                        hooks_[i].rank, hooks_[i].has_gate() ? "yes" : "no",
+                        hooks_[i].h_mu_e.empty() ? "no" : "yes",
+                        hooks_[i].scale, hooks_[i].default_delta_clip);
+        }
+    }
+
+    // Compute deterministic 64-bit FNV-1a adapter fingerprint for prefix-cache invalidation.
+    adapter_path_ = adapter_path;
+    // Compute deterministic fingerprints over adapter metadata/content, .rkex/.rkim artifact identity,
+    // and exact target hook layer placement so any swap/re-hook invalidates prefix cache!
+    {
+        auto mix_into = [](uint64_t & h, const void * p, size_t n) {
+            const auto * b = static_cast<const uint8_t *>(p);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= static_cast<uint64_t>(b[i]);
+                h *= 1099511628211ULL;
+            }
+        };
+        auto mix_str = [&](uint64_t & h, const std::string & s) {
+            const uint64_t sz = static_cast<uint64_t>(s.size());
+            mix_into(h, &sz, sizeof(sz));
+            if (!s.empty()) mix_into(h, s.data(), s.size());
+        };
+        auto mix_u64 = [&](uint64_t & h, uint64_t v) { mix_into(h, &v, sizeof(v)); };
+        auto mix_f32 = [&](uint64_t & h, float v) {
+            if (v == 0.0f) v = 0.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            mix_into(h, &bits, sizeof(bits));
+        };
+
+        // 1. Exact hook-set / layer placement fingerprint
+        uint64_t hl_fp = 14695981039346656037ULL;
+        mix_u64(hl_fp, static_cast<uint64_t>(hooks_.size()));
+        for (const auto & hk : hooks_) {
+            mix_u64(hl_fp, static_cast<uint64_t>(hk.target_host_layer));
+            mix_u64(hl_fp, static_cast<uint64_t>(hk.src_engram_layer));
+            mix_u64(hl_fp, static_cast<uint64_t>(hk.rank));
+            mix_f32(hl_fp, hk.scale);
+            mix_f32(hl_fp, hk.default_delta_clip);
+            const uint8_t flags = static_cast<uint8_t>(
+                (hk.has_gate() ? 1u : 0u) |
+                (!hk.h_mu_e.empty() ? 2u : 0u) |
+                (hk.nonlinear_silu ? 4u : 0u) |
+                (hk.channel_gate ? 8u : 0u));
+            mix_into(hl_fp, &flags, 1);
+        }
+        hook_layers_fingerprint_ = hl_fp;
+
+        // 2. Artifact identity fingerprint (.rkex/.rkim + RKAD v3 manifest JSON)
+        uint64_t art_fp = 14695981039346656037ULL;
+        mix_u64(art_fp, manifest_.format_version);
+        mix_str(art_fp, manifest_.schema);
+        mix_str(art_fp, manifest_.calibration);
+        mix_str(art_fp, manifest_.rkex_id);
+        mix_str(art_fp, manifest_.rkim_id);
+        mix_str(art_fp, manifest_json_);
+        artifact_identity_fingerprint_ = art_fp;
+
+        // 3. Full adapter fingerprint (includes path, manifest, hooks, and file content sample when on disk)
+        uint64_t h = 14695981039346656037ULL;
+        mix_str(h, adapter_path_);
+        mix_u64(h, manifest_.format_version);
+        mix_str(h, manifest_.schema);
+        mix_str(h, manifest_.provider_fingerprint);
+        mix_str(h, manifest_.calibration);
+        mix_str(h, manifest_.rkex_id);
+        mix_str(h, manifest_.rkim_id);
+        mix_u64(h, hl_fp);
+        mix_u64(h, art_fp);
+        if (!adapter_path_.empty()) {
+            FILE * afp = std::fopen(adapter_path_.c_str(), "rb");
+            if (afp) {
+                std::fseek(afp, 0, SEEK_END);
+                const long fsz = std::ftell(afp);
+                if (fsz > 0) {
+                    mix_u64(h, static_cast<uint64_t>(fsz));
+                    const size_t n_read = std::min<size_t>(static_cast<size_t>(fsz), 65536u);
+                    std::vector<uint8_t> buf(n_read);
+                    std::fseek(afp, 0, SEEK_SET);
+                    if (std::fread(buf.data(), 1, n_read, afp) == n_read) {
+                        mix_into(h, buf.data(), n_read);
+                    }
+                    if (static_cast<size_t>(fsz) > n_read) {
+                        std::fseek(afp, fsz - static_cast<long>(std::min<size_t>(static_cast<size_t>(fsz), 4096u)), SEEK_SET);
+                        const size_t tail_n = std::min<size_t>(static_cast<size_t>(fsz), 4096u);
+                        if (std::fread(buf.data(), 1, tail_n, afp) == tail_n) {
+                            mix_into(h, buf.data(), tail_n);
+                        }
+                    }
+                }
+                std::fclose(afp);
+            }
+        }
+        adapter_fingerprint_ = h;
     }
 }
 
@@ -330,17 +1146,32 @@ void EngramSidecar::init_zero_shot_projection(const std::vector<int> & layer_to_
         auto & hk = hooks_[i];
         hk.target_host_layer = std::clamp(targets[i], 0, n_host - 1);
         hk.src_engram_layer  = static_cast<int>(i) % n_eng;
+#ifdef ROOKERY_ENABLE_CUDA
         hk.device            = layer_to_device[hk.target_host_layer];
+#else
+        hk.device            = -1;
+#endif
         hk.scale             = 1.0f;
         hk.rank              = kDefaultRank;
 
         for (float & v : h_A) v = dist_a(rng);
         for (float & v : h_B) v = dist_b(rng);
 
-        hk.d_Av = dev_alloc<float>(hk.device, h_A.size());
-        hk.d_Bv = dev_alloc<float>(hk.device, h_B.size());
-        cuda_ok(cudaMemcpy(hk.d_Av, h_A.data(), h_A.size() * sizeof(float), cudaMemcpyHostToDevice), "copy zero-shot A");
-        cuda_ok(cudaMemcpy(hk.d_Bv, h_B.data(), h_B.size() * sizeof(float), cudaMemcpyHostToDevice), "copy zero-shot B");
+        if (hk.is_cpu()) {
+            hk.h_Av = h_A;
+            hk.h_Bv = h_B;
+        }
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            std::vector<uint16_t> h_A16(h_A.size()), h_B16(h_B.size());
+            for (size_t k = 0; k < h_A.size(); ++k) h_A16[k] = f32_to_f16_bits(h_A[k]);
+            for (size_t k = 0; k < h_B.size(); ++k) h_B16[k] = f32_to_f16_bits(h_B[k]);
+            hk.d_Av = dev_alloc<uint16_t>(hk.device, h_A16.size());
+            hk.d_Bv = dev_alloc<uint16_t>(hk.device, h_B16.size());
+            cuda_ok(cudaMemcpy(hk.d_Av, h_A16.data(), h_A16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "copy zero-shot A16");
+            cuda_ok(cudaMemcpy(hk.d_Bv, h_B16.data(), h_B16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "copy zero-shot B16");
+        }
+#endif
     }
 }
 
@@ -392,6 +1223,7 @@ void EngramSidecar::load_rkad_adapter(const std::string & adapter_path,
         }
         try {
             manifest_ = validate_rkad_v3_manifest(manifest_str, table_.cfg(), host_arch_, n_host, d_host_, hc_);
+            manifest_json_ = std::move(manifest_str);
         } catch (...) {
             std::fclose(fp);
             throw;
@@ -400,15 +1232,42 @@ void EngramSidecar::load_rkad_adapter(const std::string & adapter_path,
 
     hooks_.resize(n_hooks);
 
-    auto read_upload = [&](int dev, size_t n_elems) -> float * {
+    auto read_weights_f16 = [&](int dev, size_t n_elems, std::vector<float> & cpu_dst, uint16_t *& gpu_dst) {
         std::vector<float> tmp(n_elems);
         if (std::fread(tmp.data(), sizeof(float), n_elems, fp) != n_elems) {
             std::fclose(fp);
             throw std::runtime_error("Unexpected EOF reading RKAD adapter weights");
         }
-        float * d_ptr = dev_alloc<float>(dev, n_elems);
-        cuda_ok(cudaMemcpy(d_ptr, tmp.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice), "upload RKAD weight");
-        return d_ptr;
+        if (dev < 0) {
+            cpu_dst = std::move(tmp);
+            gpu_dst = nullptr;
+        }
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            std::vector<uint16_t> tmp16(n_elems);
+            for (size_t k = 0; k < n_elems; ++k) tmp16[k] = f32_to_f16_bits(tmp[k]);
+            gpu_dst = dev_alloc<uint16_t>(dev, n_elems);
+            cuda_ok(cudaMemcpy(gpu_dst, tmp16.data(), n_elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload RKAD weight f16");
+        }
+#endif
+    };
+
+    auto read_weights_f32 = [&](int dev, size_t n_elems, std::vector<float> & cpu_dst, float *& gpu_dst) {
+        std::vector<float> tmp(n_elems);
+        if (std::fread(tmp.data(), sizeof(float), n_elems, fp) != n_elems) {
+            std::fclose(fp);
+            throw std::runtime_error("Unexpected EOF reading RKAD adapter weights");
+        }
+        if (dev < 0) {
+            cpu_dst = std::move(tmp);
+            gpu_dst = nullptr;
+        }
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            gpu_dst = dev_alloc<float>(dev, n_elems);
+            cuda_ok(cudaMemcpy(gpu_dst, tmp.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice), "upload RKAD weight f32");
+        }
+#endif
     };
 
     for (uint32_t i = 0; i < n_hooks; ++i) {
@@ -417,6 +1276,8 @@ void EngramSidecar::load_rkad_adapter(const std::string & adapter_path,
         uint32_t hook_rank  = rank_hdr;
         bool     has_mu_e   = (version >= 2);
         bool     has_gate   = (has_gate_hdr != 0);
+        bool     nonlinear_silu = false;
+        bool     channel_gate   = false;
         float    delta_clip = 0.0f;
 
         if (std::fread(meta_i, sizeof(int32_t), 2, fp) != 2 || std::fread(&scale, sizeof(float), 1, fp) != 1) {
@@ -424,16 +1285,18 @@ void EngramSidecar::load_rkad_adapter(const std::string & adapter_path,
             throw std::runtime_error("Unexpected EOF reading RKAD hook metadata");
         }
         if (version >= 3) {
-            uint32_t h_extra[2]{}; // hook_rank, hook_flags (bit0=mu_e, bit1=gate, bit2=delta_clip)
+            uint32_t h_extra[2]{}; // hook_rank, hook_flags (bit0=mu_e, bit1=gate, bit2=delta_clip, bit3=silu, bit4=ch_gate)
             if (std::fread(h_extra, sizeof(uint32_t), 2, fp) != 2 ||
                 std::fread(&delta_clip, sizeof(float), 1, fp) != 1) {
                 std::fclose(fp);
                 throw std::runtime_error("Unexpected EOF reading RKAD v3 hook extension metadata");
             }
-            hook_rank = h_extra[0];
-            has_mu_e  = (h_extra[1] & 1u) != 0;
-            has_gate  = (h_extra[1] & 2u) != 0;
+            hook_rank      = h_extra[0];
+            has_mu_e       = (h_extra[1] & 1u) != 0;
+            has_gate       = (h_extra[1] & 2u) != 0;
             if ((h_extra[1] & 4u) == 0) delta_clip = 0.0f;
+            nonlinear_silu = (h_extra[1] & 8u) != 0;
+            channel_gate   = (h_extra[1] & 16u) != 0;
 
             // Strict bounds checking in v3 (no silent clamping!)
             if (meta_i[0] < 0 || meta_i[0] >= n_host) {
@@ -451,9 +1314,15 @@ void EngramSidecar::load_rkad_adapter(const std::string & adapter_path,
         auto & hk = hooks_[i];
         hk.target_host_layer  = std::clamp(meta_i[0], 0, n_host - 1);
         hk.src_engram_layer   = std::clamp(meta_i[1], 0, n_eng - 1);
+#ifdef ROOKERY_ENABLE_CUDA
         hk.device             = layer_to_device[hk.target_host_layer];
+#else
+        hk.device             = -1;
+#endif
         hk.scale              = scale;
         hk.default_delta_clip = delta_clip;
+        hk.nonlinear_silu     = nonlinear_silu;
+        hk.channel_gate       = channel_gate;
         hk.rank               = static_cast<int>(hook_rank);
         hk.h_mu_e.clear();
 
@@ -466,25 +1335,26 @@ void EngramSidecar::load_rkad_adapter(const std::string & adapter_path,
         }
 
         if (hook_rank == 0) {
-            hk.d_Av = read_upload(hk.device, static_cast<size_t>(d_host) * d_engram);
+            read_weights_f16(hk.device, static_cast<size_t>(d_host) * d_engram, hk.h_Av, hk.d_Av);
         } else {
-            hk.d_Av = read_upload(hk.device, static_cast<size_t>(hook_rank) * d_engram);
-            hk.d_Bv = read_upload(hk.device, static_cast<size_t>(d_host) * hook_rank);
+            read_weights_f16(hk.device, static_cast<size_t>(hook_rank) * d_engram, hk.h_Av, hk.d_Av);
+            read_weights_f16(hk.device, static_cast<size_t>(d_host) * hook_rank, hk.h_Bv, hk.d_Bv);
         }
         if (has_gate) {
             if (hook_rank == 0) {
-                hk.d_Ak = read_upload(hk.device, static_cast<size_t>(d_host) * d_engram);
+                read_weights_f16(hk.device, static_cast<size_t>(d_host) * d_engram, hk.h_Ak, hk.d_Ak);
             } else {
-                hk.d_Ak = read_upload(hk.device, static_cast<size_t>(hook_rank) * d_engram);
-                hk.d_Bk = read_upload(hk.device, static_cast<size_t>(d_host) * hook_rank);
+                read_weights_f16(hk.device, static_cast<size_t>(hook_rank) * d_engram, hk.h_Ak, hk.d_Ak);
+                read_weights_f16(hk.device, static_cast<size_t>(d_host) * hook_rank, hk.h_Bk, hk.d_Bk);
             }
-            hk.d_gatew = read_upload(hk.device, static_cast<size_t>(hc_) * d_host);
+            read_weights_f32(hk.device, static_cast<size_t>(hc_) * d_host, hk.h_gatew, hk.d_gatew);
         }
     }
     std::fclose(fp);
 }
 
 void EngramSidecar::enable_calibration_dump(const std::string & out_path, bool dump_delta) {
+    flush_async();
     close_calibration_dump();
     dump_delta_ = dump_delta;
     delta_next_to_hook_.assign(layer_to_hook_.size(), -1);
@@ -528,6 +1398,7 @@ void EngramSidecar::close_calibration_dump() {
 }
 
 void EngramSidecar::enable_tail_ce_dump(const std::string & out_path, int target_host_layer, int src_engram_layer) {
+    flush_async();
     close_tail_ce_dump();
     ce_target_layer_ = target_host_layer;
     ce_src_layer_    = src_engram_layer;
@@ -581,14 +1452,21 @@ void EngramSidecar::advance_seq_state(EngramSeqState & st,
         st.rollback_to(start_pos);
     }
 
-    if (host_tok_ == nullptr || !table_.has_tokenizer()) {
-        // Direct token-ID passthrough
+    if (host_tok_ == nullptr || !table_.has_tokenizer() || same_tokenizer_) {
+        // Direct token-ID passthrough: emit only the minimal O(T + ngram_size) window
+        // so long-context (256K-1M) decode never copies the full sequence history!
+        const int n_ctx_need = std::max(0, table_.cfg().ngram_size - 1);
         const int base = static_cast<int>(st.src_seq_cache.size());
         for (int i = 0; i < T; ++i) {
             st.src_seq_cache.push_back(host_tokens[i]);
-            out_aligned_pos[i] = base + i;
         }
-        out_src_window = st.src_seq_cache;
+        const int win_start = std::max(0, base - n_ctx_need);
+        const int win_end   = base + T;
+        out_src_window.assign(st.src_seq_cache.begin() + win_start,
+                              st.src_seq_cache.begin() + win_end);
+        for (int i = 0; i < T; ++i) {
+            out_aligned_pos[i] = (base - win_start) + i;
+        }
         return;
     }
 
@@ -717,6 +1595,7 @@ bool EngramSidecar::verify_incremental_addressing(const std::vector<int32_t> & h
                                                   int & out_hash_col_matches,
                                                   int & out_hash_col_total,
                                                   bool verbose) {
+    flush_async();
     out_tokens_checked   = 0;
     out_src_tok_matches  = 0;
     out_hash_col_matches = 0;
@@ -817,6 +1696,7 @@ void EngramSidecar::prepare_step(const std::vector<int32_t> & host_tokens,
                                  int start_pos,
                                  const EngramRuntimeParams & params,
                                  int seq_id) {
+    flush_async();
     const int T = static_cast<int>(host_tokens.size());
     if (T <= 0 || hooks_.empty()) return;
 
@@ -830,70 +1710,113 @@ void EngramSidecar::prepare_step(const std::vector<int32_t> & host_tokens,
     const int d_eng  = table_.cfg().engram_dim();
     const int n_cols = table_.cfg().n_cols;
 
-    // 1. Hash all hooked Engram layers & issue non-blocking prefetches up front
-    for (size_t hi = 0; hi < hooks_.size(); ++hi) {
-        if (hooks_[hi].scale == 0.0f && dump_fp_ == nullptr) continue;
-        scratch_hook_rows_[hi].resize(static_cast<size_t>(T) * n_cols);
-        scratch_hook_valid_[hi].resize(static_cast<size_t>(T) * n_cols);
-        for (int i = 0; i < T; ++i) {
-            table_.hash_tokens(hooks_[hi].src_engram_layer, scratch_src_win_, scratch_aligned_pos_[i], 1,
-                               scratch_single_ids_, scratch_single_valid_);
-            std::memcpy(scratch_hook_rows_[hi].data() + static_cast<size_t>(i) * n_cols,
-                        scratch_single_ids_.data(), n_cols * sizeof(int32_t));
-            std::memcpy(scratch_hook_valid_[hi].data() + static_cast<size_t>(i) * n_cols,
-                        scratch_single_valid_.data(), n_cols * sizeof(float));
-        }
-        table_.prefetch_rows(scratch_hook_rows_[hi].data(), static_cast<int>(scratch_hook_rows_[hi].size()));
-    }
+    // 1. Populate per-token runtime controls, hash active hooks, & fire non-blocking prefetches up front
+    bool any_hook_gather = false;
+    bool has_late_hook   = false;
+    bool has_gpu_hook    = false;
+    int  max_active_rows = 0;
+    async_hook_state_.assign(hooks_.size(), 0);
 
-    const auto tp2 = std::chrono::steady_clock::now();
-
-    // 2. Gather + dequant (+ optional RKAD v2/v3 mean-centering) & populate per-token CUDA-Graph-safe params
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
         auto & hk = hooks_[hi];
         if (hk.scale == 0.0f && dump_fp_ == nullptr) continue;
+
+        if (hk.is_cpu()) {
+            hk.ensure_cpu_batch(T, d_eng, d_host_);
+        } else if (T > max_batch_) {
+            throw std::runtime_error("EngramSidecar::prepare_step batch T=" + std::to_string(T) +
+                                     " exceeds GPU max_batch=" + std::to_string(max_batch_));
+        }
+        EngramRuntimeParams * par_buf = hk.params_host_buf();
 
         const float eff_scale = params.scale * hk.scale;
         const float eff_clip  = (params.delta_clip_ratio > 0.0f) ? params.delta_clip_ratio : hk.default_delta_clip;
         bool any_active = false;
         for (int t = 0; t < T; ++t) {
             const float tok_scale = resolve_token_scale(host_tokens[t], eff_scale);
-            hk.h_params_pin[t] = EngramRuntimeParams{tok_scale, params.gate_bias, eff_clip, 0.0f};
+            par_buf[t] = EngramRuntimeParams{tok_scale, params.gate_bias, eff_clip, 0.0f};
             if (tok_scale != 0.0f) any_active = true;
         }
 
-        // Skip table gather if all tokens have tok_scale == 0 and no dump is active (still upload zeroed params so GPU early-exits!)
-        if (any_active || dump_fp_ != nullptr) {
-            table_.gather_dequant_f32(scratch_hook_rows_[hi].data(), scratch_hook_valid_[hi].data(), T, hk.h_engram_pin);
-            // Never subtract mu_E when dumping calibration vectors (prevents double-centering!)
-            if (!hk.h_mu_e.empty() && dump_fp_ == nullptr && ce_fp_ == nullptr) {
-                const float * mu = hk.h_mu_e.data();
-                for (int t = 0; t < T; ++t) {
-                    float * dst = hk.h_engram_pin + static_cast<size_t>(t) * d_eng;
-                    for (int d = 0; d < d_eng; ++d) dst[d] -= mu[d];
-                }
+        const bool need_gather = (any_active || dump_fp_ != nullptr);
+        if (need_gather) {
+            scratch_hook_rows_[hi].resize(static_cast<size_t>(T) * n_cols);
+            scratch_hook_valid_[hi].resize(static_cast<size_t>(T) * n_cols);
+            for (int i = 0; i < T; ++i) {
+                table_.hash_tokens(hk.src_engram_layer, scratch_src_win_, scratch_aligned_pos_[i], 1,
+                                   scratch_single_ids_, scratch_single_valid_);
+                std::memcpy(scratch_hook_rows_[hi].data() + static_cast<size_t>(i) * n_cols,
+                            scratch_single_ids_.data(), n_cols * sizeof(int32_t));
+                std::memcpy(scratch_hook_valid_[hi].data() + static_cast<size_t>(i) * n_cols,
+                            scratch_single_valid_.data(), n_cols * sizeof(float));
             }
+            const int n_rows_h = static_cast<int>(scratch_hook_rows_[hi].size());
+            async_hook_state_[hi] = 2;
+            any_hook_gather = true;
+            max_active_rows = std::max(max_active_rows, n_rows_h);
+            if (hk.target_host_layer >= 1) has_late_hook = true;
+            if (!hk.is_cpu()) has_gpu_hook = true;
+        } else if (!hk.is_cpu()) {
+            // GPU hook with zeroed params still needs params uploaded so graph kernels early-exit
+            async_hook_state_[hi] = 1;
+            has_gpu_hook = true;
+        }
+    }
+
+    // Decide whether to overlap cold NVMe prefetch + gather + H2D asynchronously with host layers 0..L-1:
+    // - Never async when scale==0 (no gather needed), during dumps, or during CUDA-graphed GPU T=1 decode.
+    // - In auto mode, only trigger when NVMe prefetch is active and at least one hook sits at layer >= 1,
+    //   keeping the warm-RAM T=1 hot path 100% inline with zero thread wakeups!
+    const bool allow_gpu_async = !has_gpu_hook || (T > 1) || !cuda_graphs_enabled_;
+    const bool auto_trigger    = table_.should_nvme_prefetch(max_active_rows) && has_late_hook;
+    const bool use_async       = any_hook_gather && (dump_fp_ == nullptr) && (ce_fp_ == nullptr) &&
+                                 allow_gpu_async && (async_overlap_mode_ != 0) &&
+                                 (async_overlap_mode_ > 0 || auto_trigger);
+
+    if (use_async) {
+        const auto tp2 = std::chrono::steady_clock::now();
+        launch_async_gather(T);
+        prof_.steps += 1;
+        prof_.tokens += static_cast<uint64_t>(T);
+        prof_.tokenize_align_us += std::chrono::duration<double, std::micro>(tp1 - tp0).count();
+        prof_.hash_prefetch_us  += std::chrono::duration<double, std::micro>(tp2 - tp1).count();
+        return;
+    }
+
+    // Synchronous path: issue non-blocking prefetches for all active hooks up front before gathering
+    for (size_t hi = 0; hi < hooks_.size(); ++hi) {
+        if (async_hook_state_[hi] < 2) continue;
+        table_.prefetch_rows(scratch_hook_rows_[hi].data(), static_cast<int>(scratch_hook_rows_[hi].size()));
+    }
+
+    const auto tp2 = std::chrono::steady_clock::now();
+
+    // 2. Synchronous inline gather + dequant (+ optional RKAD v2/v3 mean-centering)
+    for (size_t hi = 0; hi < hooks_.size(); ++hi) {
+        if (async_hook_state_[hi] < 2) continue;
+        auto & hk = hooks_[hi];
+        float * eng_buf = hk.engram_host_buf();
+        table_.gather_dequant_f32(scratch_hook_rows_[hi].data(), scratch_hook_valid_[hi].data(), T, eng_buf);
+        // Never subtract mu_E when dumping calibration vectors (prevents double-centering!)
+        if (!hk.h_mu_e.empty() && dump_fp_ == nullptr && ce_fp_ == nullptr) {
+            engram_cpu_sub_mu_e(eng_buf, hk.h_mu_e.data(), T, d_eng);
         }
     }
 
     const auto tp3 = std::chrono::steady_clock::now();
 
-    // 3. Upload fixed-address params & Engram inputs on each hook's dedicated non-blocking H2D stream,
-    //    then explicitly synchronize H2D completion before returning so ANY host compute stream
-    //    (blocking, cudaStreamNonBlocking, or CUDA Graph replay) sees coherent buffers!
+    // 3. Upload fixed-address params & Engram inputs on each GPU hook's dedicated non-blocking H2D stream,
+    //    then explicitly synchronize H2D completion before returning (skipped for CPU hooks).
+#ifdef ROOKERY_ENABLE_CUDA
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
         auto & hk = hooks_[hi];
-        if (hk.scale == 0.0f && dump_fp_ == nullptr) continue;
-        bool any_active = false;
-        for (int t = 0; t < T; ++t) {
-            if (hk.h_params_pin[t].scale != 0.0f) { any_active = true; break; }
-        }
+        if (hk.is_cpu() || async_hook_state_[hi] == 0) continue;
         cuda_ok(cudaSetDevice(hk.device), "engram upload setDevice");
         cuda_ok(cudaMemcpyAsync(hk.d_params, hk.h_params_pin,
                                 static_cast<size_t>(T) * sizeof(EngramRuntimeParams),
                                 cudaMemcpyHostToDevice, hk.h2d_stream),
                 "engram params H2D");
-        if (any_active || dump_fp_ != nullptr) {
+        if (async_hook_state_[hi] >= 2) {
             cuda_ok(cudaMemcpyAsync(hk.d_engram_in, hk.h_engram_pin,
                                     static_cast<size_t>(T) * d_eng * sizeof(float),
                                     cudaMemcpyHostToDevice, hk.h2d_stream),
@@ -902,10 +1825,11 @@ void EngramSidecar::prepare_step(const std::vector<int32_t> & host_tokens,
     }
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
         auto & hk = hooks_[hi];
-        if (hk.scale == 0.0f && dump_fp_ == nullptr) continue;
+        if (hk.is_cpu() || async_hook_state_[hi] == 0) continue;
         cuda_ok(cudaSetDevice(hk.device), "engram sync setDevice");
         cuda_ok(cudaStreamSynchronize(hk.h2d_stream), "engram h2d sync");
     }
+#endif
 
     const auto tp4 = std::chrono::steady_clock::now();
     prof_.steps += 1;
@@ -920,6 +1844,7 @@ void EngramSidecar::prepare_batch_step(const std::vector<int> & seq_ids,
                                        const std::vector<int32_t> & host_tokens,
                                        const std::vector<int32_t> & positions,
                                        const std::vector<EngramRuntimeParams> & per_token_params) {
+    flush_async();
     const int T = static_cast<int>(host_tokens.size());
     if (T <= 0 || hooks_.empty()) return;
     if (static_cast<int>(seq_ids.size()) != T ||
@@ -932,9 +1857,42 @@ void EngramSidecar::prepare_batch_step(const std::vector<int> & seq_ids,
     const int d_eng  = table_.cfg().engram_dim();
     const int n_cols = table_.cfg().n_cols;
 
+    bool any_hook_gather = false;
+    bool has_late_hook   = false;
+    bool has_gpu_hook    = false;
+    int  max_active_rows = 0;
+    async_hook_state_.assign(hooks_.size(), 0);
+
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
-        scratch_hook_rows_[hi].resize(static_cast<size_t>(T) * n_cols);
-        scratch_hook_valid_[hi].resize(static_cast<size_t>(T) * n_cols);
+        auto & hk = hooks_[hi];
+        if (hk.scale == 0.0f) continue;
+        if (hk.is_cpu()) {
+            hk.ensure_cpu_batch(T, d_eng, d_host_);
+        } else if (T > max_batch_) {
+            throw std::runtime_error("EngramSidecar::prepare_step batch T=" + std::to_string(T) +
+                                     " exceeds GPU max_batch=" + std::to_string(max_batch_));
+        }
+        EngramRuntimeParams * par_buf = hk.params_host_buf();
+        bool any_active = false;
+        for (int t = 0; t < T; ++t) {
+            const float eff_scale = resolve_token_scale(host_tokens[t], per_token_params[t].scale * hk.scale);
+            const float eff_clip  = (per_token_params[t].delta_clip_ratio > 0.0f)
+                ? per_token_params[t].delta_clip_ratio : hk.default_delta_clip;
+            par_buf[t] = EngramRuntimeParams{eff_scale, per_token_params[t].gate_bias, eff_clip, 0.0f};
+            if (eff_scale != 0.0f) any_active = true;
+        }
+        if (any_active) {
+            scratch_hook_rows_[hi].resize(static_cast<size_t>(T) * n_cols);
+            scratch_hook_valid_[hi].resize(static_cast<size_t>(T) * n_cols);
+            async_hook_state_[hi] = 2;
+            any_hook_gather = true;
+            max_active_rows = std::max(max_active_rows, T * n_cols);
+            if (hk.target_host_layer >= 1) has_late_hook = true;
+            if (!hk.is_cpu()) has_gpu_hook = true;
+        } else if (!hk.is_cpu()) {
+            async_hook_state_[hi] = 1;
+            has_gpu_hook = true;
+        }
     }
 
     std::vector<int32_t> s_win, s_pos;
@@ -942,7 +1900,7 @@ void EngramSidecar::prepare_batch_step(const std::vector<int> & seq_ids,
         auto & st = seq_states_[seq_ids[t]];
         advance_seq_state(st, {host_tokens[t]}, positions[t], s_win, s_pos);
         for (size_t hi = 0; hi < hooks_.size(); ++hi) {
-            if (hooks_[hi].scale == 0.0f) continue;
+            if (async_hook_state_[hi] < 2) continue;
             table_.hash_tokens(hooks_[hi].src_engram_layer, s_win, s_pos[0], 1,
                                scratch_single_ids_, scratch_single_valid_);
             std::memcpy(scratch_hook_rows_[hi].data() + static_cast<size_t>(t) * n_cols,
@@ -954,8 +1912,22 @@ void EngramSidecar::prepare_batch_step(const std::vector<int> & seq_ids,
 
     const auto tp1 = std::chrono::steady_clock::now();
 
+    const bool allow_gpu_async = !has_gpu_hook || (T > 1) || !cuda_graphs_enabled_;
+    const bool auto_trigger    = table_.should_nvme_prefetch(max_active_rows) && has_late_hook;
+    const bool use_async       = any_hook_gather && (dump_fp_ == nullptr) && (ce_fp_ == nullptr) &&
+                                 allow_gpu_async && (async_overlap_mode_ != 0) &&
+                                 (async_overlap_mode_ > 0 || auto_trigger);
+
+    if (use_async) {
+        launch_async_gather(T);
+        prof_.steps += 1;
+        prof_.tokens += static_cast<uint64_t>(T);
+        prof_.tokenize_align_us += std::chrono::duration<double, std::micro>(tp1 - tp0).count();
+        return;
+    }
+
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
-        if (hooks_[hi].scale == 0.0f) continue;
+        if (async_hook_state_[hi] < 2) continue;
         table_.prefetch_rows(scratch_hook_rows_[hi].data(), static_cast<int>(scratch_hook_rows_[hi].size()));
     }
 
@@ -963,43 +1935,38 @@ void EngramSidecar::prepare_batch_step(const std::vector<int> & seq_ids,
 
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
         auto & hk = hooks_[hi];
-        if (hk.scale == 0.0f) continue;
-        bool any_active = false;
-        for (int t = 0; t < T; ++t) {
-            const float eff_scale = resolve_token_scale(host_tokens[t], per_token_params[t].scale * hk.scale);
-            const float eff_clip  = (per_token_params[t].delta_clip_ratio > 0.0f)
-                ? per_token_params[t].delta_clip_ratio : hk.default_delta_clip;
-            hk.h_params_pin[t] = EngramRuntimeParams{eff_scale, per_token_params[t].gate_bias, eff_clip, 0.0f};
-            if (eff_scale != 0.0f) any_active = true;
-        }
-        if (any_active) {
-            table_.gather_dequant_f32(scratch_hook_rows_[hi].data(), scratch_hook_valid_[hi].data(), T, hk.h_engram_pin);
+        if (async_hook_state_[hi] == 0) continue;
+        if (async_hook_state_[hi] >= 2) {
+            float * eng_buf = hk.engram_host_buf();
+            table_.gather_dequant_f32(scratch_hook_rows_[hi].data(), scratch_hook_valid_[hi].data(), T, eng_buf);
             if (!hk.h_mu_e.empty()) {
-                const float * mu = hk.h_mu_e.data();
-                for (int t = 0; t < T; ++t) {
-                    float * dst = hk.h_engram_pin + static_cast<size_t>(t) * d_eng;
-                    for (int d = 0; d < d_eng; ++d) dst[d] -= mu[d];
-                }
+                engram_cpu_sub_mu_e(eng_buf, hk.h_mu_e.data(), T, d_eng);
             }
         }
-        cuda_ok(cudaSetDevice(hk.device), "engram batch upload setDevice");
-        cuda_ok(cudaMemcpyAsync(hk.d_params, hk.h_params_pin,
-                                static_cast<size_t>(T) * sizeof(EngramRuntimeParams),
-                                cudaMemcpyHostToDevice, hk.h2d_stream),
-                "engram batch params H2D");
-        if (any_active) {
-            cuda_ok(cudaMemcpyAsync(hk.d_engram_in, hk.h_engram_pin,
-                                    static_cast<size_t>(T) * d_eng * sizeof(float),
+#ifdef ROOKERY_ENABLE_CUDA
+        if (!hk.is_cpu()) {
+            cuda_ok(cudaSetDevice(hk.device), "engram batch upload setDevice");
+            cuda_ok(cudaMemcpyAsync(hk.d_params, hk.h_params_pin,
+                                    static_cast<size_t>(T) * sizeof(EngramRuntimeParams),
                                     cudaMemcpyHostToDevice, hk.h2d_stream),
-                    "engram batch H2D");
+                    "engram batch params H2D");
+            if (async_hook_state_[hi] >= 2) {
+                cuda_ok(cudaMemcpyAsync(hk.d_engram_in, hk.h_engram_pin,
+                                        static_cast<size_t>(T) * d_eng * sizeof(float),
+                                        cudaMemcpyHostToDevice, hk.h2d_stream),
+                        "engram batch H2D");
+            }
         }
+#endif
     }
+#ifdef ROOKERY_ENABLE_CUDA
     for (size_t hi = 0; hi < hooks_.size(); ++hi) {
         auto & hk = hooks_[hi];
-        if (hk.scale == 0.0f) continue;
+        if (hk.is_cpu() || async_hook_state_[hi] == 0) continue;
         cuda_ok(cudaSetDevice(hk.device), "engram batch sync setDevice");
         cuda_ok(cudaStreamSynchronize(hk.h2d_stream), "engram batch h2d sync");
     }
+#endif
 
     const auto tp3 = std::chrono::steady_clock::now();
     prof_.steps += 1;
@@ -1011,15 +1978,29 @@ void EngramSidecar::prepare_batch_step(const std::vector<int> & seq_ids,
 
 void EngramSidecar::on_post_layer(int layer_idx, int device, float * d_inpL, int n_tokens, int n_embd, int hc, cudaStream_t stream) {
     if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= layer_to_hook_.size()) return;
+    (void) stream;
 
-    const int d_eng = table_.cfg().engram_dim();
+    const int  d_eng  = table_.cfg().engram_dim();
+#ifdef ROOKERY_ENABLE_CUDA
+    const bool on_cpu = (device < 0);
+#else
+    (void) device;
+    const bool on_cpu = true;
+#endif
 
     // Optional RKCE tail-CE dump at target layer
     if (ce_fp_ != nullptr && layer_idx == ce_target_layer_) {
         const size_t n_h = static_cast<size_t>(n_tokens) * hc * n_embd;
         ce_h_tmp_.resize(n_h);
-        cuda_ok(cudaMemcpyAsync(ce_h_tmp_.data(), d_inpL, n_h * sizeof(float), cudaMemcpyDeviceToHost, stream), "engram ce D2H");
-        cuda_ok(cudaStreamSynchronize(stream), "engram ce sync");
+        if (on_cpu) {
+            std::memcpy(ce_h_tmp_.data(), d_inpL, n_h * sizeof(float));
+        }
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            cuda_ok(cudaMemcpyAsync(ce_h_tmp_.data(), d_inpL, n_h * sizeof(float), cudaMemcpyDeviceToHost, stream), "engram ce D2H");
+            cuda_ok(cudaStreamSynchronize(stream), "engram ce sync");
+        }
+#endif
 
         std::vector<uint16_t> h_f16(n_h);
         for (size_t k = 0; k < n_h; ++k) h_f16[k] = f32_to_f16_bits(ce_h_tmp_[k]);
@@ -1039,21 +2020,28 @@ void EngramSidecar::on_post_layer(int layer_idx, int device, float * d_inpL, int
         layer_idx < static_cast<int>(delta_next_to_hook_.size()) && delta_next_to_hook_[layer_idx] >= 0) {
         const int hi_prev = delta_next_to_hook_[layer_idx];
         auto & hk_prev = hooks_[hi_prev];
-        float * d_tmp = (device == hk_prev.device) ? hk_prev.d_hmean : dev_alloc<float>(device, static_cast<size_t>(n_tokens) * n_embd);
-        launch_engram_mean_streams(d_inpL, d_tmp, n_tokens, n_embd, hc, stream);
         dump_h_tmp_.resize(static_cast<size_t>(n_tokens) * n_embd);
-        cuda_ok(cudaMemcpyAsync(dump_h_tmp_.data(), d_tmp,
-                                static_cast<size_t>(n_tokens) * n_embd * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream), "engram delta D2H");
-        cuda_ok(cudaStreamSynchronize(stream), "engram delta sync");
-        if (device != hk_prev.device) cudaFree(d_tmp);
+        if (on_cpu) {
+            engram_cpu_mean_streams(d_inpL, dump_h_tmp_.data(), n_tokens, n_embd, hc);
+        }
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            float * d_tmp = (device == hk_prev.device) ? hk_prev.d_hmean : dev_alloc<float>(device, static_cast<size_t>(n_tokens) * n_embd);
+            launch_engram_mean_streams(d_inpL, d_tmp, n_tokens, n_embd, hc, stream);
+            cuda_ok(cudaMemcpyAsync(dump_h_tmp_.data(), d_tmp,
+                                    static_cast<size_t>(n_tokens) * n_embd * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream), "engram delta D2H");
+            cuda_ok(cudaStreamSynchronize(stream), "engram delta sync");
+            if (device != hk_prev.device) cudaFree(d_tmp);
+        }
+#endif
 
         const auto & h0 = dump_h_prev_[hi_prev];
         if (h0.size() == dump_h_tmp_.size()) {
             for (size_t k = 0; k < dump_h_tmp_.size(); ++k) dump_h_tmp_[k] -= h0[k];
             const int32_t rec_hdr[2] = {hi_prev, n_tokens};
             std::fwrite(rec_hdr, sizeof(int32_t), 2, dump_fp_);
-            std::fwrite(hk_prev.h_engram_pin, sizeof(float), static_cast<size_t>(n_tokens) * d_eng, dump_fp_);
+            std::fwrite(hk_prev.engram_host_buf(), sizeof(float), static_cast<size_t>(n_tokens) * d_eng, dump_fp_);
             std::fwrite(dump_h_tmp_.data(), sizeof(float), static_cast<size_t>(n_tokens) * n_embd, dump_fp_);
             dump_records_ += static_cast<uint64_t>(n_tokens);
         }
@@ -1064,51 +2052,162 @@ void EngramSidecar::on_post_layer(int layer_idx, int device, float * d_inpL, int
 
     auto & hk = hooks_[hi];
 
+    // If an asynchronous cold-NVMe gather was kicked off in prepare_step(), lazily join ONLY this hook here!
+    // Fast path when background gather already completed during layers 0..L-1: single acquire load, zero lock!
+#ifdef ROOKERY_ENABLE_CUDA
+    if (!on_cpu && stream != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            cuda_graphs_enabled_ = true;
+            flush_async();
+        }
+    }
+#endif
+    if (async_job_active_.load(std::memory_order_acquire) &&
+        static_cast<size_t>(hi) < hook_ready_n_ &&
+        !hook_ready_[hi].load(std::memory_order_acquire)) {
+        wait_for_hook_ready(hi);
+    }
+    fold_async_stats_if_done();
+
     // Optional calibration pair dump (before injection, so target hidden state is unperturbed!)
     if (dump_fp_ != nullptr) {
-        launch_engram_mean_streams(d_inpL, hk.d_hmean, n_tokens, n_embd, hc, stream);
         dump_h_tmp_.resize(static_cast<size_t>(n_tokens) * n_embd);
-        cuda_ok(cudaMemcpyAsync(dump_h_tmp_.data(), hk.d_hmean,
-                                static_cast<size_t>(n_tokens) * n_embd * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream), "engram dump D2H");
-        cuda_ok(cudaStreamSynchronize(stream), "engram dump sync");
+        if (on_cpu) {
+            engram_cpu_mean_streams(d_inpL, dump_h_tmp_.data(), n_tokens, n_embd, hc);
+        }
+#ifdef ROOKERY_ENABLE_CUDA
+        else {
+            launch_engram_mean_streams(d_inpL, hk.d_hmean, n_tokens, n_embd, hc, stream);
+            cuda_ok(cudaMemcpyAsync(dump_h_tmp_.data(), hk.d_hmean,
+                                    static_cast<size_t>(n_tokens) * n_embd * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream), "engram dump D2H");
+            cuda_ok(cudaStreamSynchronize(stream), "engram dump sync");
+        }
+#endif
 
         if (dump_delta_) {
             dump_h_prev_[hi] = dump_h_tmp_;
         } else {
             const int32_t rec_hdr[2] = {hi, n_tokens};
             std::fwrite(rec_hdr, sizeof(int32_t), 2, dump_fp_);
-            std::fwrite(hk.h_engram_pin, sizeof(float), static_cast<size_t>(n_tokens) * d_eng, dump_fp_);
+            std::fwrite(hk.engram_host_buf(), sizeof(float), static_cast<size_t>(n_tokens) * d_eng, dump_fp_);
             std::fwrite(dump_h_tmp_.data(), sizeof(float), static_cast<size_t>(n_tokens) * n_embd, dump_fp_);
             dump_records_ += static_cast<uint64_t>(n_tokens);
         }
     }
 
-    // Permanently disabled hook (e.g. auto-gated off in adapter file): skip graph capture completely
+    // Permanently disabled hook (e.g. auto-gated off in adapter file): skip completely
     if (hk.scale == 0.0f) return;
 
+    if (hk.is_cpu() || on_cpu) {
+        const auto tp0 = std::chrono::steady_clock::now();
+        hk.ensure_cpu_batch(n_tokens, d_eng, n_embd);
+
+        const float *               e_in   = hk.h_engram_cpu.data();
+        const EngramRuntimeParams * params = hk.h_params_cpu.data();
+        float *                     mid    = hk.h_mid_cpu.data();
+        float *                     val    = hk.h_val_cpu.data();
+
+        if (hk.rank == 0) {
+            engram_cpu_matvec_f32(e_in, hk.h_Av.data(), val, params, n_tokens, n_embd, d_eng);
+        } else {
+            engram_cpu_matvec_f32(e_in, hk.h_Av.data(), mid, params, n_tokens, hk.rank, d_eng);
+            if (hk.nonlinear_silu) {
+                const size_t n_mid = static_cast<size_t>(n_tokens) * hk.rank;
+                for (size_t i = 0; i < n_mid; ++i) mid[i] = mid[i] / (1.0f + std::exp(-mid[i]));
+            }
+            engram_cpu_matvec_f32(mid,  hk.h_Bv.data(), val, params, n_tokens, n_embd,  hk.rank);
+        }
+
+        const float * key = nullptr;
+        if (!hk.h_Ak.empty()) {
+            float * key_mut = hk.h_key_cpu.data();
+            if (hk.rank == 0) {
+                engram_cpu_matvec_f32(e_in, hk.h_Ak.data(), key_mut, params, n_tokens, n_embd, d_eng);
+            } else {
+                engram_cpu_matvec_f32(e_in, hk.h_Ak.data(), mid,     params, n_tokens, hk.rank, d_eng);
+                if (hk.nonlinear_silu) {
+                    const size_t n_mid = static_cast<size_t>(n_tokens) * hk.rank;
+                    for (size_t i = 0; i < n_mid; ++i) mid[i] = mid[i] / (1.0f + std::exp(-mid[i]));
+                }
+                engram_cpu_matvec_f32(mid,  hk.h_Bk.data(), key_mut, params, n_tokens, n_embd,  hk.rank);
+            }
+            key = key_mut;
+        }
+
+        const float * gate_w = hk.h_gatew.empty() ? nullptr : hk.h_gatew.data();
+        if (hk.channel_gate && key != nullptr) {
+            const float inv_d = 1.0f / static_cast<float>(n_embd);
+            for (int t = 0; t < n_tokens; ++t) {
+                const auto & p = params[t];
+                if (p.scale == 0.0f) continue;
+                const float * v = val + static_cast<size_t>(t) * n_embd;
+                const float * k = key + static_cast<size_t>(t) * n_embd;
+                float k_ss = 0.0f;
+                for (int d = 0; d < n_embd; ++d) k_ss += k[d] * k[d];
+                const float inv_k = 1.0f / std::sqrt(k_ss * inv_d + 1e-6f);
+                for (int s = 0; s < hc; ++s) {
+                    float * h = d_inpL + (static_cast<size_t>(t) * hc + s) * n_embd;
+                    const float * gw = gate_w ? (gate_w + static_cast<size_t>(s) * n_embd) : nullptr;
+                    float h_ss = 0.0f;
+                    for (int d = 0; d < n_embd; ++d) h_ss += h[d] * h[d];
+                    const float h_rms = std::sqrt(h_ss * inv_d + 1e-6f);
+                    const float inv_h = 1.0f / h_rms;
+                    float clip_mult = 1.0f;
+                    if (p.delta_clip_ratio > 0.0f) {
+                        float dv_ss = 0.0f;
+                        for (int d = 0; d < n_embd; ++d) {
+                            const float w = gw ? gw[d] : 1.0f;
+                            const float gc = p.scale / (1.0f + std::exp(-((h[d] * inv_h) * (k[d] * inv_k) * w + p.gate_bias)));
+                            const float dv = gc * v[d];
+                            dv_ss += dv * dv;
+                        }
+                        const float dv_rms = std::sqrt(dv_ss * inv_d + 1e-6f);
+                        const float max_d = p.delta_clip_ratio * h_rms;
+                        if (dv_rms > max_d && dv_rms > 1e-6f) clip_mult = max_d / dv_rms;
+                    }
+                    const float eff_scale = p.scale * clip_mult;
+                    for (int d = 0; d < n_embd; ++d) {
+                        const float w = gw ? gw[d] : 1.0f;
+                        const float gc = eff_scale / (1.0f + std::exp(-((h[d] * inv_h) * (k[d] * inv_k) * w + p.gate_bias)));
+                        h[d] += gc * v[d];
+                    }
+                }
+            }
+        } else {
+            engram_cpu_gated_inject(d_inpL, val, key, gate_w, params, n_tokens, n_embd, hc, 1e-6f);
+        }
+
+        const auto tp1 = std::chrono::steady_clock::now();
+        prof_.cpu_hook_us += std::chrono::duration<double, std::micro>(tp1 - tp0).count();
+        prof_.cpu_hook_calls += 1;
+        return;
+    }
+
+#ifdef ROOKERY_ENABLE_CUDA
     if (gpu_profile_) cudaEventRecord(hk.ev_start, stream);
 
     // Always capture fixed-address kernels reading hk.d_params[t] so per-request enable/disable/scale/clip
     // works dynamically WITHOUT ever invalidating or recapturing CUDA Graphs!
     if (hk.rank == 0) {
-        launch_engram_matvec_f32(hk.d_engram_in, hk.d_Av, hk.d_val, hk.d_params, n_tokens, n_embd, d_eng, stream);
+        launch_engram_matvec_f16(hk.d_engram_in, hk.d_Av, hk.d_val, hk.d_params, n_tokens, n_embd, d_eng, stream, false);
     } else {
-        launch_engram_matvec_f32(hk.d_engram_in, hk.d_Av, hk.d_mid, hk.d_params, n_tokens, hk.rank, d_eng, stream);
-        launch_engram_matvec_f32(hk.d_mid,       hk.d_Bv, hk.d_val, hk.d_params, n_tokens, n_embd, hk.rank, stream);
+        launch_engram_matvec_f16(hk.d_engram_in, hk.d_Av, hk.d_mid, hk.d_params, n_tokens, hk.rank, d_eng, stream, hk.nonlinear_silu);
+        launch_engram_matvec_f16(hk.d_mid,       hk.d_Bv, hk.d_val, hk.d_params, n_tokens, n_embd, hk.rank, stream, false);
     }
 
     if (hk.d_Ak != nullptr && hk.d_key != nullptr) {
         if (hk.rank == 0) {
-            launch_engram_matvec_f32(hk.d_engram_in, hk.d_Ak, hk.d_key, hk.d_params, n_tokens, n_embd, d_eng, stream);
+            launch_engram_matvec_f16(hk.d_engram_in, hk.d_Ak, hk.d_key, hk.d_params, n_tokens, n_embd, d_eng, stream, false);
         } else {
-            launch_engram_matvec_f32(hk.d_engram_in, hk.d_Ak, hk.d_mid, hk.d_params, n_tokens, hk.rank, d_eng, stream);
-            launch_engram_matvec_f32(hk.d_mid,       hk.d_Bk, hk.d_key, hk.d_params, n_tokens, n_embd, hk.rank, stream);
+            launch_engram_matvec_f16(hk.d_engram_in, hk.d_Ak, hk.d_mid, hk.d_params, n_tokens, hk.rank, d_eng, stream, hk.nonlinear_silu);
+            launch_engram_matvec_f16(hk.d_mid,       hk.d_Bk, hk.d_key, hk.d_params, n_tokens, n_embd, hk.rank, stream, false);
         }
     }
 
     launch_engram_gated_inject(d_inpL, hk.d_val, hk.d_key, hk.d_gatew,
-                               hk.d_params, n_tokens, n_embd, hc, 1e-6f, stream);
+                               hk.d_params, n_tokens, n_embd, hc, 1e-6f, stream, hk.channel_gate);
 
     if (gpu_profile_) {
         cudaEventRecord(hk.ev_stop, stream);
@@ -1118,15 +2217,64 @@ void EngramSidecar::on_post_layer(int layer_idx, int device, float * d_inpL, int
         prof_.gpu_hook_us += static_cast<double>(ms) * 1000.0;
         prof_.gpu_hook_calls += 1;
     }
-}
-#else
-EngramSidecar::~EngramSidecar() = default;
-void EngramSidecar::init(const std::string &, const BpeTokenizer *, const std::vector<int> &,
-                         int, int, int, const std::string &, float, const std::vector<int> &, const std::string &) {
-    throw std::runtime_error("EngramSidecar requires a CUDA build");
-}
-void EngramSidecar::prepare_step(const std::vector<int32_t> &, int, const EngramRuntimeParams &, int) {}
-void EngramSidecar::on_post_layer(int, int, float *, int, int, int, cudaStream_t) {}
 #endif
+}
+
+std::vector<EngramSidecar::EngramHookInfo> EngramSidecar::hook_infos() const {
+    std::vector<EngramHookInfo> out;
+    out.reserve(hooks_.size());
+    const int d_eng = table_.cfg().engram_dim();
+    for (const auto & hk : hooks_) {
+        out.push_back(EngramHookInfo{hk.target_host_layer, hk.src_engram_layer, d_eng, hk.scale});
+    }
+    return out;
+}
+
+void EngramSidecar::extract_seq_cpu(const std::vector<int32_t> & host_tokens,
+                                    int hi,
+                                    std::vector<float> & out_e,
+                                    std::vector<float> & out_scale) {
+    if (hi < 0 || static_cast<size_t>(hi) >= hooks_.size()) {
+        throw std::out_of_range("EngramSidecar::extract_seq_cpu: hook index out of range");
+    }
+    const int T = static_cast<int>(host_tokens.size());
+    const int d_eng = table_.cfg().engram_dim();
+    const int n_cols = table_.cfg().n_cols;
+    const auto & hk = hooks_[static_cast<size_t>(hi)];
+
+    out_e.assign(static_cast<size_t>(T) * d_eng, 0.0f);
+    out_scale.assign(static_cast<size_t>(T), 0.0f);
+    if (T <= 0) return;
+
+    auto & st = seq_states_[0];
+    std::vector<int32_t> src_win;
+    std::vector<int32_t> aligned_pos;
+    advance_seq_state(st, host_tokens, 0, src_win, aligned_pos);
+
+    std::vector<int32_t> rows(static_cast<size_t>(T) * n_cols, 0);
+    std::vector<float>   valid(static_cast<size_t>(T) * n_cols, 0.0f);
+    std::vector<int32_t> single_ids;
+    std::vector<float>   single_valid;
+    for (int i = 0; i < T; ++i) {
+        table_.hash_tokens(hk.src_engram_layer, src_win, aligned_pos[i], 1, single_ids, single_valid);
+        std::memcpy(rows.data()  + static_cast<size_t>(i) * n_cols, single_ids.data(),   n_cols * sizeof(int32_t));
+        std::memcpy(valid.data() + static_cast<size_t>(i) * n_cols, single_valid.data(), n_cols * sizeof(float));
+    }
+
+    bool any_active = false;
+    for (int t = 0; t < T; ++t) {
+        const float s = resolve_token_scale(host_tokens[t], hk.scale);
+        out_scale[static_cast<size_t>(t)] = s;
+        if (s != 0.0f) any_active = true;
+    }
+
+    if (any_active) {
+        table_.prefetch_rows(rows.data(), static_cast<int>(rows.size()));
+        table_.gather_dequant_f32(rows.data(), valid.data(), T, out_e.data());
+        if (!hk.h_mu_e.empty()) {
+            engram_cpu_sub_mu_e(out_e.data(), hk.h_mu_e.data(), T, d_eng);
+        }
+    }
+}
 
 } // namespace rookery

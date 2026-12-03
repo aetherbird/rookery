@@ -1,4 +1,7 @@
 #include "cpu/gemma4_cpu.h"
+#include "cpu/rknpu_matmul.h"
+#include "engram/engram_sidecar.h"
+#include "models/gemma4_runner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -8,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
 
 namespace rookery::cpu {
 
@@ -25,18 +29,13 @@ inline size_t kv_head_stride_bytes(int head_dim, KvCacheType kv_type) {
     return static_cast<size_t>(head_dim) * sizeof(uint16_t);
 }
 
-inline std::vector<int> read_int_or_array(const GgufFile & meta, const std::string & key, int n_layers, int fallback) {
-    std::vector<int> out(static_cast<size_t>(n_layers), fallback);
-    if (!meta.has_kv(key)) return out;
-    const auto & v = meta.kv(key);
-    if (auto * vu = std::get_if<std::vector<uint64_t>>(&v.data)) {
-        for (int i = 0; i < n_layers && i < static_cast<int>(vu->size()); ++i) out[i] = static_cast<int>((*vu)[i]);
-    } else if (auto * vi = std::get_if<std::vector<int64_t>>(&v.data)) {
-        for (int i = 0; i < n_layers && i < static_cast<int>(vi->size()); ++i) out[i] = static_cast<int>((*vi)[i]);
-    } else {
-        out.assign(static_cast<size_t>(n_layers), static_cast<int>(v.as_u64()));
-    }
-    return out;
+template <typename Fn>
+inline void g4_cpu_prof_mark(bool prof, double & acc, Fn && fn) {
+    if (!prof) { fn(); return; }
+    const auto a = std::chrono::steady_clock::now();
+    fn();
+    const auto b = std::chrono::steady_clock::now();
+    acc += std::chrono::duration<double, std::milli>(b - a).count();
 }
 
 } // namespace
@@ -61,79 +60,23 @@ void Gemma4CpuModel::load(const std::string & gguf_path,
                           int n_threads) {
     const auto t0 = std::chrono::steady_clock::now();
     sg_ = ShardedGguf::open(gguf_path);
-    const std::string arch = sg_.get_str("general.architecture");
-    if (arch != "gemma4") {
-        throw std::runtime_error("Gemma4CpuModel::load: expected general.architecture='gemma4', got '" + arch + "'");
-    }
+    cfg_ = parse_gemma4_config(sg_, max_ctx, kv_type);
 
     pool_.init(n_threads);
 
-    const GgufFile & meta = sg_.meta();
-    cfg_.n_layers              = static_cast<int>(sg_.get_u64("gemma4.block_count", 42));
-    cfg_.n_embd                = static_cast<int>(sg_.get_u64("gemma4.embedding_length", 2560));
-    cfg_.n_head                = static_cast<int>(sg_.get_u64("gemma4.attention.head_count", 8));
-    cfg_.head_dim_full         = static_cast<int>(sg_.get_u64("gemma4.attention.key_length", 512));
-    cfg_.head_dim_swa          = static_cast<int>(sg_.get_u64("gemma4.attention.key_length_swa", 256));
-    cfg_.rope_dim_full         = static_cast<int>(sg_.get_u64("gemma4.rope.dimension_count", cfg_.head_dim_full));
-    cfg_.rope_dim_swa          = static_cast<int>(sg_.get_u64("gemma4.rope.dimension_count_swa", cfg_.head_dim_swa));
-    cfg_.rope_freq_base_full   = static_cast<float>(sg_.get_f64("gemma4.rope.freq_base", 1000000.0));
-    cfg_.rope_freq_base_swa    = static_cast<float>(sg_.get_f64("gemma4.rope.freq_base_swa", 10000.0));
-    cfg_.rms_eps               = static_cast<float>(sg_.get_f64("gemma4.attention.layer_norm_rms_epsilon", 1e-6));
-    cfg_.sliding_window        = static_cast<int>(sg_.get_u64("gemma4.attention.sliding_window", 512));
-    cfg_.shared_kv_layers      = static_cast<int>(sg_.get_u64("gemma4.attention.shared_kv_layers", 0));
-    cfg_.n_layer_kv_from_start = cfg_.n_layers - cfg_.shared_kv_layers;
-    cfg_.n_embd_per_layer      = static_cast<int>(sg_.get_u64("gemma4.embedding_length_per_layer_input", 0));
-    cfg_.n_expert              = static_cast<int>(sg_.get_u64("gemma4.expert_count", 0));
-    cfg_.n_expert_used         = static_cast<int>(sg_.get_u64("gemma4.expert_used_count", 0));
-    cfg_.final_logit_softcap   = static_cast<float>(sg_.get_f64("gemma4.final_logit_softcapping", 30.0));
-    cfg_.max_ctx               = max_ctx;
-    cfg_.kv_type               = kv_type;
-    cfg_.kv_q8_0               = (kv_type != KvCacheType::F16);
-    cfg_.swa_slots             = std::min(max_ctx, std::max(2048, cfg_.sliding_window * 2));
-
-    if (meta.has_kv("gemma4.expert_feed_forward_length")) {
-        auto ff_exp_arr = read_int_or_array(meta, "gemma4.expert_feed_forward_length", cfg_.n_layers, 0);
-        cfg_.n_ff_exp = ff_exp_arr.empty() ? 0 : ff_exp_arr[0];
-    } else {
-        cfg_.n_ff_exp = 0;
-    }
-
-    cfg_.n_head_kv = read_int_or_array(meta, "gemma4.attention.head_count_kv", cfg_.n_layers, 1);
-    cfg_.n_ff      = read_int_or_array(meta, "gemma4.feed_forward_length", cfg_.n_layers, 6144);
-
-    cfg_.is_swa.assign(static_cast<size_t>(cfg_.n_layers), true);
-    if (meta.has_kv("gemma4.attention.sliding_window_pattern")) {
-        const auto & pv = meta.kv("gemma4.attention.sliding_window_pattern");
-        if (auto * vb = std::get_if<std::vector<bool>>(&pv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vb->size()); ++il) cfg_.is_swa[il] = (*vb)[il];
-        } else if (auto * vu = std::get_if<std::vector<uint64_t>>(&pv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vu->size()); ++il) cfg_.is_swa[il] = ((*vu)[il] != 0);
-        } else if (auto * vi = std::get_if<std::vector<int64_t>>(&pv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vi->size()); ++il) cfg_.is_swa[il] = ((*vi)[il] != 0);
-        }
-    }
-
-    // KV sharing map: layers >= n_layer_kv_from_start reuse the last own-KV layer with the same SWA type
-    cfg_.kv_source.resize(static_cast<size_t>(cfg_.n_layers));
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        if (il < cfg_.n_layer_kv_from_start) {
-            cfg_.kv_source[il] = il;
-        } else {
-            int src = 0;
-            for (int j = cfg_.n_layer_kv_from_start - 1; j >= 0; --j) {
-                if (cfg_.is_swa[j] == cfg_.is_swa[il]) { src = j; break; }
-            }
-            cfg_.kv_source[il] = src;
-        }
-    }
-
     tok_embd_ = bind_tensor("token_embd.weight");
-    cfg_.n_vocab = static_cast<int>(tok_embd_.ne[1]);
 
     if (cfg_.n_embd_per_layer > 0) {
         per_layer_tok_embd_   = bind_tensor("per_layer_token_embd.weight");
         per_layer_model_proj_ = bind_tensor("per_layer_model_proj.weight");
         per_layer_proj_norm_  = bind_tensor("per_layer_proj_norm.weight");
+        // Advise OS for random NVMe access on multi-GB PLE tables (avoids 128 KiB readahead amplification
+        // and prevents cold PLE rows from evicting active transformer weights from RAM!).
+        if (per_layer_tok_embd_.ptr && per_layer_tok_embd_.nbytes > 0) {
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(per_layer_tok_embd_.ptr) & ~uintptr_t(4095);
+            const size_t plen = per_layer_tok_embd_.nbytes + (reinterpret_cast<uintptr_t>(per_layer_tok_embd_.ptr) - p0);
+            madvise(reinterpret_cast<void *>(p0), plen, MADV_RANDOM);
+        }
     }
 
     output_norm_ = bind_tensor("output_norm.weight");
@@ -198,6 +141,15 @@ void Gemma4CpuModel::load(const std::string & gguf_path,
             }
             L.ffn_down_exps       = bind_tensor(pfx + "ffn_down_exps.weight");
             L.ffn_down_exps_scale = bind_tensor(pfx + "ffn_down_exps.scale", false);
+        }
+
+        if (cfg_.res_moe_n_expert > 0 && cfg_.res_moe_n_expert_used > 0 && il >= cfg_.res_moe_layer_start) {
+            L.res_moe_gate_inp = bind_tensor(pfx + "ffn_gate_inp.res_f32", false);
+            if (L.res_moe_gate_inp.valid()) {
+                L.res_moe_gate_exps = bind_tensor(pfx + "ffn_gate_exps.res_weight");
+                L.res_moe_up_exps   = bind_tensor(pfx + "ffn_up_exps.res_weight");
+                L.res_moe_down_exps = bind_tensor(pfx + "ffn_down_exps.res_weight");
+            }
         }
 
         if (cfg_.n_embd_per_layer > 0) {
@@ -304,6 +256,13 @@ void Gemma4CpuModel::ensure_batch_buffers(int T) {
         top_w_.resize(static_cast<size_t>(T) * cfg_.n_expert_used);
     }
 
+    if (cfg_.res_moe_n_expert > 0 && cfg_.res_moe_n_expert_used > 0) {
+        res_moe_out_.resize(static_cast<size_t>(T) * H);
+        res_router_logits_.resize(static_cast<size_t>(T) * cfg_.res_moe_n_expert);
+        res_top_ids_.resize(static_cast<size_t>(T) * cfg_.res_moe_n_expert_used);
+        res_top_w_.resize(static_cast<size_t>(T) * cfg_.res_moe_n_expert_used);
+    }
+
     if (cfg_.n_embd_per_layer > 0) {
         const size_t ple_tot = static_cast<size_t>(T) * cfg_.n_layers * cfg_.n_embd_per_layer;
         ple_raw_.resize(ple_tot);
@@ -328,28 +287,62 @@ void Gemma4CpuModel::run_forward(const int32_t * tokens,
     const int H = cfg_.n_embd;
     const bool prof = (std::getenv("ROOKERY_PROFILE") != nullptr);
     double ms_emb = 0, ms_qkv = 0, ms_attn = 0, ms_wo = 0, ms_dense = 0, ms_rtr = 0, ms_moe = 0, ms_ple = 0, ms_norm = 0, ms_head = 0;
-    auto mark = [&](double & acc, auto fn) {
-        if (!prof) { fn(); return; }
-        const auto a = std::chrono::steady_clock::now();
-        fn();
-        const auto b = std::chrono::steady_clock::now();
-        acc += std::chrono::duration<double, std::milli>(b - a).count();
-    };
 
     // 1. Token embedding * sqrt(n_embd)
-    mark(ms_emb, [&]() {
-        embedding_lookup(tok_embd_, tokens, cur_.data(), H, T);
+    const bool prune_prefill = (T > 1 && hook_ == nullptr);
+    const bool prune_shared_ple = (cfg_.n_embd_per_layer > 0) && prune_prefill &&
+                                  (cfg_.n_layer_kv_from_start < cfg_.n_layers);
+    const int ple_layers_all = prune_shared_ple ? cfg_.n_layer_kv_from_start : cfg_.n_layers;
+
+    g4_cpu_prof_mark(prof, ms_emb, [&]() {
+        embedding_lookup_slice_mt(pool_, tok_embd_, tokens, cur_.data(), 0, H, T);
         scale_inplace(cur_.data(), static_cast<size_t>(T) * H, std::sqrt(static_cast<float>(H)));
 
         // 2. Per-Layer Embeddings (PLE, E2B/E4B)
+        // On shared-KV prefill (T > 1), layers >= n_layer_kv_from_start only run for the LAST token (T-1)
+        // when compute_logits==true! Skipping them on tokens 0..T-2 cuts PLE table + BF16 proj work by ~43%!
         if (cfg_.n_embd_per_layer > 0) {
-            const int ple_total_dim = cfg_.n_layers * cfg_.n_embd_per_layer;
-            embedding_lookup(per_layer_tok_embd_, tokens, ple_raw_.data(), ple_total_dim, T);
-            linear(pool_, per_layer_model_proj_, cur_.data(), nullptr, nullptr, ple_proj_.data(), T);
-            gemma4_ple_combine(ple_proj_.data(), ple_raw_.data(),
-                               static_cast<const float *>(per_layer_proj_norm_.ptr),
-                               ple_buf_.data(), T, cfg_.n_layers, cfg_.n_embd_per_layer,
-                               cfg_.rms_eps, H);
+            const int ple_dim = cfg_.n_embd_per_layer;
+            const int active_dim = ple_layers_all * ple_dim;
+            embedding_lookup_slice_mt(pool_, per_layer_tok_embd_, tokens, ple_raw_.data(), 0, active_dim, T, true);
+
+            CpuTensor mp_active = per_layer_model_proj_;
+            mp_active.ne[1] = static_cast<uint64_t>(active_dim);
+            linear(pool_, mp_active, cur_.data(), nullptr, nullptr, ple_proj_.data(), T);
+
+            if (T >= 4 && pool_.num_threads() > 1) {
+                pool_.parallel_for(T, [&](int t0, int t1, int) {
+                    const size_t off = static_cast<size_t>(t0) * active_dim;
+                    gemma4_ple_combine(ple_proj_.data() + off, ple_raw_.data() + off,
+                                       static_cast<const float *>(per_layer_proj_norm_.ptr),
+                                       ple_buf_.data() + off, t1 - t0, ple_layers_all, ple_dim,
+                                       cfg_.rms_eps, H);
+                });
+            } else {
+                gemma4_ple_combine(ple_proj_.data(), ple_raw_.data(),
+                                   static_cast<const float *>(per_layer_proj_norm_.ptr),
+                                   ple_buf_.data(), T, ple_layers_all, ple_dim,
+                                   cfg_.rms_eps, H);
+            }
+
+            if (prune_shared_ple && compute_logits) {
+                const int sh_layers = cfg_.n_layers - cfg_.n_layer_kv_from_start;
+                const int sh_dim    = sh_layers * ple_dim;
+                const size_t sh_off = static_cast<size_t>(T) * active_dim;
+                const int32_t last_tok = tokens[T - 1];
+                embedding_lookup_slice_mt(pool_, per_layer_tok_embd_, &last_tok, ple_raw_.data() + sh_off,
+                                          active_dim, sh_dim, 1, false);
+                const auto mp_tr = dtype_traits(per_layer_model_proj_.dtype);
+                const size_t mp_row_b = (static_cast<size_t>(H) / mp_tr.block_elems) * mp_tr.block_bytes;
+                CpuTensor mp_sh = per_layer_model_proj_;
+                mp_sh.ptr   = static_cast<const uint8_t *>(per_layer_model_proj_.ptr) + static_cast<size_t>(active_dim) * mp_row_b;
+                mp_sh.ne[1] = static_cast<uint64_t>(sh_dim);
+                linear(pool_, mp_sh, cur_.data() + static_cast<size_t>(T - 1) * H, nullptr, nullptr, ple_proj_.data() + sh_off, 1);
+                gemma4_ple_combine(ple_proj_.data() + sh_off, ple_raw_.data() + sh_off,
+                                   static_cast<const float *>(per_layer_proj_norm_.ptr),
+                                   ple_buf_.data() + sh_off, 1, sh_layers, ple_dim,
+                                   cfg_.rms_eps, H);
+            }
         }
     });
 
@@ -358,253 +351,324 @@ void Gemma4CpuModel::run_forward(const int32_t * tokens,
     const int32_t * pos_cur = positions;
     int32_t last_pos = positions[T - 1];
 
-    // Parallel rmsnorm + residual helpers for prefill (T >= 8) with zero barrier overhead on decode (T == 1)
-    auto rmsnorm_par = [&](const float * src, const float * w, float * dst, int rows) {
-        if (rows >= 8 && pool_.num_threads() > 1) {
-            pool_.parallel_for(rows, [&](int t0, int t1, int) {
-                rmsnorm(src + static_cast<size_t>(t0) * H, w, dst + static_cast<size_t>(t0) * H, H, t1 - t0, cfg_.rms_eps);
-            });
-        } else {
-            rmsnorm(src, w, dst, H, rows, cfg_.rms_eps);
-        }
-    };
-    auto post_norm_add_par = [&](float * sub, const float * w, const float * base, float * dst, int rows) {
-        if (rows >= 8 && pool_.num_threads() > 1) {
-            pool_.parallel_for(rows, [&](int t0, int t1, int) {
-                const int n = t1 - t0;
-                const size_t off = static_cast<size_t>(t0) * H;
-                rmsnorm(sub + off, w, sub + off, H, n, cfg_.rms_eps);
-                const size_t cnt = static_cast<size_t>(n) * H;
-                for (size_t i = 0; i < cnt; ++i) dst[off + i] = base[off + i] + sub[off + i];
-            });
-        } else {
-            rmsnorm(sub, w, sub, H, rows, cfg_.rms_eps);
-            const size_t cnt = static_cast<size_t>(rows) * H;
-            for (size_t i = 0; i < cnt; ++i) dst[i] = base[i] + sub[i];
-        }
-    };
+    // 3. Transformer blocks (shared topology via run_gemma4_layers)
+    struct CpuOps {
+        Gemma4CpuModel * self;
+        int T;
+        int H;
+        bool prof;
+        bool prune_shared_ple;
+        int ple_layers_all;
+        int & ple_tok_off;
+        const int32_t *& pos_cur;
+        int32_t last_pos;
+        double & ms_qkv;
+        double & ms_attn;
+        double & ms_wo;
+        double & ms_dense;
+        double & ms_rtr;
+        double & ms_moe;
+        double & ms_ple;
+        double & ms_norm;
 
-    // 3. Transformer blocks
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        // Prefill pruning for shared-KV models: layers >= n_layer_kv_from_start do not write KV!
-        if (il == cfg_.n_layer_kv_from_start && cfg_.n_layer_kv_from_start < cfg_.n_layers && T_cur > 1) {
-            if (!compute_logits) break;
-            std::memcpy(cur_.data(), cur_.data() + static_cast<size_t>(T_cur - 1) * H, static_cast<size_t>(H) * sizeof(float));
+        void rmsnorm_par(const float * src, const float * w, float * dst, int rows) {
+            if (rows >= 8 && self->pool_.num_threads() > 1) {
+                self->pool_.parallel_for(rows, [&](int t0, int t1, int) {
+                    rmsnorm(src + static_cast<size_t>(t0) * H, w, dst + static_cast<size_t>(t0) * H, H, t1 - t0, self->cfg_.rms_eps);
+                });
+            } else {
+                rmsnorm(src, w, dst, H, rows, self->cfg_.rms_eps);
+            }
+        }
+
+        void post_norm_add_par(float * sub, const float * w, const float * base, float * dst, int rows) {
+            if (rows >= 8 && self->pool_.num_threads() > 1) {
+                self->pool_.parallel_for(rows, [&](int t0, int t1, int) {
+                    const int n = t1 - t0;
+                    const size_t off = static_cast<size_t>(t0) * H;
+                    rmsnorm(sub + off, w, sub + off, H, n, self->cfg_.rms_eps);
+                    const size_t cnt = static_cast<size_t>(n) * H;
+                    for (size_t i = 0; i < cnt; ++i) dst[off + i] = base[off + i] + sub[off + i];
+                });
+            } else {
+                rmsnorm(sub, w, sub, H, rows, self->cfg_.rms_eps);
+                const size_t cnt = static_cast<size_t>(rows) * H;
+                for (size_t i = 0; i < cnt; ++i) dst[i] = base[i] + sub[i];
+            }
+        }
+
+        bool is_moe(int il) const {
+            return self->layers_[il].is_moe;
+        }
+
+        void prune_to_last_token(int & T_cur) {
+            std::memcpy(self->cur_.data(), self->cur_.data() + static_cast<size_t>(T_cur - 1) * H,
+                        static_cast<size_t>(H) * sizeof(float));
             ple_tok_off = T_cur - 1;
             T_cur = 1;
             pos_cur = &last_pos;
         }
 
-        const auto & L = layers_[il];
-        const int hd       = L.is_swa ? cfg_.head_dim_swa : cfg_.head_dim_full;
-        const int rope_dim = L.is_swa ? cfg_.rope_dim_swa : cfg_.rope_dim_full;
-        const float fbase  = L.is_swa ? cfg_.rope_freq_base_swa : cfg_.rope_freq_base_full;
-        const int n_kv     = L.n_head_kv;
-        const int kv_src   = L.kv_source;
-        const int kv_slots = L.is_swa ? cfg_.swa_slots : full_kv_cap_;
-        const int swa_win  = L.is_swa ? cfg_.sliding_window : 0;
+        void attention_block(int il, int T_cur) {
+            const auto & L     = self->layers_[il];
+            const auto & cfg   = self->cfg_;
+            const int hd       = L.is_swa ? cfg.head_dim_swa : cfg.head_dim_full;
+            const int rope_dim = L.is_swa ? cfg.rope_dim_swa : cfg.rope_dim_full;
+            const float fbase  = L.is_swa ? cfg.rope_freq_base_swa : cfg.rope_freq_base_full;
+            const int n_kv     = L.n_head_kv;
+            const int kv_src   = L.kv_source;
+            const int kv_slots = L.is_swa ? cfg.swa_slots : self->full_kv_cap_;
+            const int swa_win  = L.is_swa ? cfg.sliding_window : 0;
 
-        // ---- Attention ----
-        mark(ms_norm, [&]() {
-            rmsnorm_par(cur_.data(), static_cast<const float *>(L.attn_norm.ptr), x_norm_.data(), T_cur);
-        });
+            g4_cpu_prof_mark(prof, ms_norm, [&]() {
+                rmsnorm_par(self->cur_.data(), static_cast<const float *>(L.attn_norm.ptr), self->x_norm_.data(), T_cur);
+            });
 
-        mark(ms_qkv, [&]() {
-            if (L.wqkv.valid()) {
-                const int q_dim = cfg_.n_head * hd;
-                const int k_dim = n_kv * hd;
-                const int v_dim = n_kv * hd;
-                const int tot_d = q_dim + k_dim + v_dim;
-                linear(pool_, L.wqkv, x_norm_.data(), nullptr, nullptr, qkv_buf_.data(), T_cur);
-                for (int t = 0; t < T_cur; ++t) {
-                    const float * row = qkv_buf_.data() + static_cast<size_t>(t) * tot_d;
-                    std::memcpy(q_buf_.data() + static_cast<size_t>(t) * q_dim, row, static_cast<size_t>(q_dim) * sizeof(float));
-                    if (L.has_kv) {
-                        std::memcpy(k_buf_.data() + static_cast<size_t>(t) * k_dim, row + q_dim, static_cast<size_t>(k_dim) * sizeof(float));
-                        std::memcpy(v_buf_.data() + static_cast<size_t>(t) * v_dim, row + q_dim + k_dim, static_cast<size_t>(v_dim) * sizeof(float));
+            g4_cpu_prof_mark(prof, ms_qkv, [&]() {
+                if (L.wqkv.valid()) {
+                    const int q_dim = cfg.n_head * hd;
+                    const int k_dim = n_kv * hd;
+                    const int v_dim = n_kv * hd;
+                    const int tot_d = q_dim + k_dim + v_dim;
+                    linear(self->pool_, L.wqkv, self->x_norm_.data(), nullptr, nullptr, self->qkv_buf_.data(), T_cur);
+                    for (int t = 0; t < T_cur; ++t) {
+                        const float * row = self->qkv_buf_.data() + static_cast<size_t>(t) * tot_d;
+                        std::memcpy(self->q_buf_.data() + static_cast<size_t>(t) * q_dim, row, static_cast<size_t>(q_dim) * sizeof(float));
+                        if (L.has_kv) {
+                            std::memcpy(self->k_buf_.data() + static_cast<size_t>(t) * k_dim, row + q_dim, static_cast<size_t>(k_dim) * sizeof(float));
+                            std::memcpy(self->v_buf_.data() + static_cast<size_t>(t) * v_dim, row + q_dim + k_dim, static_cast<size_t>(v_dim) * sizeof(float));
+                        }
                     }
-                }
-            } else if (L.has_kv) {
-                if (L.wv.valid()) {
-                    const LinearSpec specs[3] = {
-                        {&L.wq, q_buf_.data()},
-                        {&L.wk, k_buf_.data()},
-                        {&L.wv, v_buf_.data()},
-                    };
-                    linear_multi(pool_, specs, 3, x_norm_.data(), nullptr, nullptr, T_cur);
+                } else if (L.has_kv) {
+                    if (L.wv.valid()) {
+                        const LinearSpec specs[3] = {
+                            {&L.wq, self->q_buf_.data()},
+                            {&L.wk, self->k_buf_.data()},
+                            {&L.wv, self->v_buf_.data()},
+                        };
+                        linear_multi(self->pool_, specs, 3, self->x_norm_.data(), nullptr, nullptr, T_cur);
+                    } else {
+                        // k_eq_v alternative attention (full-attn layers in Gemma 4 26B-A4B): V = raw K before K-norm/RoPE
+                        const LinearSpec specs[2] = {
+                            {&L.wq, self->q_buf_.data()},
+                            {&L.wk, self->k_buf_.data()},
+                        };
+                        linear_multi(self->pool_, specs, 2, self->x_norm_.data(), nullptr, nullptr, T_cur);
+                        std::memcpy(self->v_buf_.data(), self->k_buf_.data(), static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float));
+                    }
                 } else {
-                    // k_eq_v alternative attention (full-attn layers in Gemma 4 26B-A4B): V = raw K before K-norm/RoPE
-                    const LinearSpec specs[2] = {
-                        {&L.wq, q_buf_.data()},
-                        {&L.wk, k_buf_.data()},
-                    };
-                    linear_multi(pool_, specs, 2, x_norm_.data(), nullptr, nullptr, T_cur);
-                    std::memcpy(v_buf_.data(), k_buf_.data(), static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float));
+                    linear(self->pool_, L.wq, self->x_norm_.data(), nullptr, nullptr, self->q_buf_.data(), T_cur);
                 }
-            } else {
-                linear(pool_, L.wq, x_norm_.data(), nullptr, nullptr, q_buf_.data(), T_cur);
-            }
-        });
+            });
 
-        mark(ms_attn, [&]() {
-            const float * rope_f = L.rope_freqs.valid() ? static_cast<const float *>(L.rope_freqs.ptr) : nullptr;
-            if (T_cur >= 8 && pool_.num_threads() > 1) {
-                pool_.parallel_for(T_cur, [&](int t0, int t1, int) {
-                    const int nt = t1 - t0;
-                    gemma4_qk_norm_rope(q_buf_.data() + static_cast<size_t>(t0) * cfg_.n_head * hd,
-                                        static_cast<const float *>(L.attn_q_norm.ptr),
-                                        rope_f, pos_cur + t0, nt, cfg_.n_head, hd, rope_dim, fbase, cfg_.rms_eps);
+            g4_cpu_prof_mark(prof, ms_attn, [&]() {
+                const float * rope_f = L.rope_freqs.valid() ? static_cast<const float *>(L.rope_freqs.ptr) : nullptr;
+                if (T_cur >= 8 && self->pool_.num_threads() > 1) {
+                    self->pool_.parallel_for(T_cur, [&](int t0, int t1, int) {
+                        const int nt = t1 - t0;
+                        gemma4_qk_norm_rope(self->q_buf_.data() + static_cast<size_t>(t0) * cfg.n_head * hd,
+                                            static_cast<const float *>(L.attn_q_norm.ptr),
+                                            rope_f, pos_cur + t0, nt, cfg.n_head, hd, rope_dim, fbase, cfg.rms_eps);
+                        if (L.has_kv) {
+                            gemma4_qk_norm_rope(self->k_buf_.data() + static_cast<size_t>(t0) * n_kv * hd,
+                                                static_cast<const float *>(L.attn_k_norm.ptr),
+                                                rope_f, pos_cur + t0, nt, n_kv, hd, rope_dim, fbase, cfg.rms_eps);
+                            gemma4_vnorm_kv_write(self->k_buf_.data() + static_cast<size_t>(t0) * n_kv * hd,
+                                                  self->v_buf_.data() + static_cast<size_t>(t0) * n_kv * hd,
+                                                  self->k_cache_[il].data(), self->v_cache_[il].data(), cfg.kv_type,
+                                                  pos_cur + t0, nt, n_kv, hd, kv_slots, L.is_swa, cfg.rms_eps);
+                        }
+                    });
+                } else {
+                    gemma4_qk_norm_rope(self->q_buf_.data(), static_cast<const float *>(L.attn_q_norm.ptr),
+                                        rope_f, pos_cur, T_cur, cfg.n_head, hd, rope_dim, fbase, cfg.rms_eps);
+
                     if (L.has_kv) {
-                        gemma4_qk_norm_rope(k_buf_.data() + static_cast<size_t>(t0) * n_kv * hd,
-                                            static_cast<const float *>(L.attn_k_norm.ptr),
-                                            rope_f, pos_cur + t0, nt, n_kv, hd, rope_dim, fbase, cfg_.rms_eps);
-                        gemma4_vnorm_kv_write(k_buf_.data() + static_cast<size_t>(t0) * n_kv * hd,
-                                              v_buf_.data() + static_cast<size_t>(t0) * n_kv * hd,
-                                              k_cache_[il].data(), v_cache_[il].data(), cfg_.kv_type,
-                                              pos_cur + t0, nt, n_kv, hd, kv_slots, L.is_swa, cfg_.rms_eps);
+                        gemma4_qk_norm_rope(self->k_buf_.data(), static_cast<const float *>(L.attn_k_norm.ptr),
+                                            rope_f, pos_cur, T_cur, n_kv, hd, rope_dim, fbase, cfg.rms_eps);
+                        gemma4_vnorm_kv_write(self->k_buf_.data(), self->v_buf_.data(),
+                                              self->k_cache_[il].data(), self->v_cache_[il].data(), cfg.kv_type,
+                                              pos_cur, T_cur, n_kv, hd, kv_slots, L.is_swa, cfg.rms_eps);
                     }
-                });
-            } else {
-                gemma4_qk_norm_rope(q_buf_.data(), static_cast<const float *>(L.attn_q_norm.ptr),
-                                    rope_f, pos_cur, T_cur, cfg_.n_head, hd, rope_dim, fbase, cfg_.rms_eps);
-
-                if (L.has_kv) {
-                    gemma4_qk_norm_rope(k_buf_.data(), static_cast<const float *>(L.attn_k_norm.ptr),
-                                        rope_f, pos_cur, T_cur, n_kv, hd, rope_dim, fbase, cfg_.rms_eps);
-                    gemma4_vnorm_kv_write(k_buf_.data(), v_buf_.data(),
-                                          k_cache_[il].data(), v_cache_[il].data(), cfg_.kv_type,
-                                          pos_cur, T_cur, n_kv, hd, kv_slots, L.is_swa, cfg_.rms_eps);
                 }
-            }
 
-            gemma4_gqa_attn(pool_, q_buf_.data(),
-                            k_cache_[kv_src].data(), v_cache_[kv_src].data(), cfg_.kv_type,
-                            pos_cur, attn_out_.data(),
-                            T_cur, cfg_.n_head, n_kv, hd, kv_slots, swa_win);
-        });
+                gemma4_gqa_attn(self->pool_, self->q_buf_.data(),
+                                self->k_cache_[kv_src].data(), self->v_cache_[kv_src].data(), cfg.kv_type,
+                                pos_cur, self->attn_out_.data(),
+                                T_cur, cfg.n_head, n_kv, hd, kv_slots, swa_win);
+            });
 
-        mark(ms_wo, [&]() {
-            linear(pool_, L.wo, attn_out_.data(), nullptr, nullptr, sub_out_.data(), T_cur);
-        });
-        mark(ms_norm, [&]() {
-            post_norm_add_par(sub_out_.data(), static_cast<const float *>(L.attn_post_norm.ptr), cur_.data(), attn_res_.data(), T_cur);
-        });
+            g4_cpu_prof_mark(prof, ms_wo, [&]() {
+                linear(self->pool_, L.wo, self->attn_out_.data(), nullptr, nullptr, self->sub_out_.data(), T_cur);
+            });
+            g4_cpu_prof_mark(prof, ms_norm, [&]() {
+                post_norm_add_par(self->sub_out_.data(), static_cast<const float *>(L.attn_post_norm.ptr),
+                                  self->cur_.data(), self->attn_res_.data(), T_cur);
+            });
+        }
 
-        // ---- Feed-Forward Network ----
-        if (L.is_moe) {
+        void moe_ffn_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+
             // 1. Dense MLP branch
-            mark(ms_dense, [&]() {
-                rmsnorm_par(attn_res_.data(), static_cast<const float *>(L.ffn_norm.ptr), x_norm_.data(), T_cur);
+            g4_cpu_prof_mark(prof, ms_dense, [&]() {
+                rmsnorm_par(self->attn_res_.data(), static_cast<const float *>(L.ffn_norm.ptr), self->x_norm_.data(), T_cur);
                 if (T_cur == 1 && (L.n_ff & 31) == 0 && (L.ffn_down.dtype != DType::Q6_K || (L.n_ff & 255) == 0)) {
-                    dense_ffn_geglu_t1(pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
-                                       x_norm_.data(), nullptr, nullptr, ffn_mlp_.data());
-                } else {
-                    const LinearSpec specs[2] = {{&L.ffn_gate, ffn_g_.data()}, {&L.ffn_up, ffn_u_.data()}};
-                    linear_multi(pool_, specs, 2, x_norm_.data(), nullptr, nullptr, T_cur);
-                    geglu_tanh_mul_mt(pool_, ffn_g_.data(), ffn_u_.data(), static_cast<size_t>(T_cur) * L.n_ff);
-                    linear(pool_, L.ffn_down, ffn_g_.data(), nullptr, nullptr, ffn_mlp_.data(), T_cur);
+                    dense_ffn_geglu_t1(self->pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                       self->x_norm_.data(), nullptr, nullptr, self->ffn_mlp_.data());
+                } else if (!RknpuEngine::instance().gated_ffn(&self->pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                                              self->x_norm_.data(), self->ffn_mlp_.data(), T_cur, /*is_geglu=*/true)) {
+                    const LinearSpec specs[2] = {{&L.ffn_gate, self->ffn_g_.data()}, {&L.ffn_up, self->ffn_u_.data()}};
+                    linear_multi(self->pool_, specs, 2, self->x_norm_.data(), nullptr, nullptr, T_cur);
+                    geglu_tanh_mul_mt(self->pool_, self->ffn_g_.data(), self->ffn_u_.data(), static_cast<size_t>(T_cur) * L.n_ff);
+                    linear(self->pool_, L.ffn_down, self->ffn_g_.data(), nullptr, nullptr, self->ffn_mlp_.data(), T_cur);
                 }
-                rmsnorm_par(ffn_mlp_.data(), static_cast<const float *>(L.ffn_post_norm_1.ptr), ffn_mlp_.data(), T_cur);
+                rmsnorm_par(self->ffn_mlp_.data(), static_cast<const float *>(L.ffn_post_norm_1.ptr), self->ffn_mlp_.data(), T_cur);
             });
 
             // 2. Router (operates on attn_res)
-            mark(ms_rtr, [&]() {
-                rmsnorm_unweighted(attn_res_.data(), router_in_.data(), H, T_cur, cfg_.rms_eps);
+            g4_cpu_prof_mark(prof, ms_rtr, [&]() {
+                rmsnorm_unweighted(self->attn_res_.data(), self->router_in_.data(), H, T_cur, cfg.rms_eps);
                 const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
                 const float * gsc = static_cast<const float *>(L.ffn_gate_inp_scale.ptr);
                 for (int t = 0; t < T_cur; ++t) {
-                    float * r = router_in_.data() + static_cast<size_t>(t) * H;
+                    float * r = self->router_in_.data() + static_cast<size_t>(t) * H;
                     for (int d = 0; d < H; ++d) r[d] *= inv_sqrt_h * gsc[d];
                 }
-                linear(pool_, L.ffn_gate_inp, router_in_.data(), nullptr, nullptr, router_logits_.data(), T_cur);
-                moe_route_softmax(router_logits_.data(), top_ids_.data(), top_w_.data(),
-                                  T_cur, cfg_.n_expert, cfg_.n_expert_used, true, 1.0f);
+                linear(self->pool_, L.ffn_gate_inp, self->router_in_.data(), nullptr, nullptr, self->router_logits_.data(), T_cur);
+                moe_route_softmax(self->router_logits_.data(), self->top_ids_.data(), self->top_w_.data(),
+                                  T_cur, cfg.n_expert, cfg.n_expert_used, true, 1.0f);
             });
 
             // 3. Expert FFN branch
-            mark(ms_moe, [&]() {
-                rmsnorm_par(attn_res_.data(), static_cast<const float *>(L.ffn_pre_norm_2.ptr), x_norm_.data(), T_cur);
+            g4_cpu_prof_mark(prof, ms_moe, [&]() {
+                rmsnorm_par(self->attn_res_.data(), static_cast<const float *>(L.ffn_pre_norm_2.ptr), self->x_norm_.data(), T_cur);
                 const float * down_sc = L.ffn_down_exps_scale.valid()
                                       ? static_cast<const float *>(L.ffn_down_exps_scale.ptr)
                                       : nullptr;
-                gemma4_moe_ffn(pool_, L.ffn_gate_up_exps, L.ffn_gate_exps, L.ffn_up_exps,
+                gemma4_moe_ffn(self->pool_, L.ffn_gate_up_exps, L.ffn_gate_exps, L.ffn_up_exps,
                                L.ffn_down_exps, down_sc,
-                               x_norm_.data(), nullptr, nullptr,
-                               top_ids_.data(), top_w_.data(),
-                               ffn_moe_.data(), T_cur, cfg_.n_expert_used);
+                               self->x_norm_.data(), nullptr, nullptr,
+                               self->top_ids_.data(), self->top_w_.data(),
+                               self->ffn_moe_.data(), T_cur, cfg.n_expert_used);
             });
 
             // 4. Combine + post_ffw_norm + residual (fused single parallel sweep for prefill!)
-            mark(ms_norm, [&]() {
-                if (T_cur >= 8 && pool_.num_threads() > 1) {
+            g4_cpu_prof_mark(prof, ms_norm, [&]() {
+                if (T_cur >= 8 && self->pool_.num_threads() > 1) {
                     const float * pn2 = static_cast<const float *>(L.ffn_post_norm_2.ptr);
                     const float * pn  = static_cast<const float *>(L.ffn_post_norm.ptr);
-                    pool_.parallel_for(T_cur, [&](int t0, int t1, int) {
+                    self->pool_.parallel_for(T_cur, [&](int t0, int t1, int) {
                         const int n = t1 - t0;
                         const size_t off = static_cast<size_t>(t0) * H;
                         const size_t cnt = static_cast<size_t>(n) * H;
-                        rmsnorm(ffn_moe_.data() + off, pn2, ffn_moe_.data() + off, H, n, cfg_.rms_eps);
-                        add_inplace(ffn_mlp_.data() + off, ffn_moe_.data() + off, cnt);
-                        rmsnorm(ffn_mlp_.data() + off, pn, sub_out_.data() + off, H, n, cfg_.rms_eps);
-                        for (size_t i = 0; i < cnt; ++i) cur_[off + i] = attn_res_[off + i] + sub_out_[off + i];
+                        rmsnorm(self->ffn_moe_.data() + off, pn2, self->ffn_moe_.data() + off, H, n, cfg.rms_eps);
+                        add_inplace(self->ffn_mlp_.data() + off, self->ffn_moe_.data() + off, cnt);
+                        rmsnorm(self->ffn_mlp_.data() + off, pn, self->sub_out_.data() + off, H, n, cfg.rms_eps);
+                        for (size_t i = 0; i < cnt; ++i) self->cur_[off + i] = self->attn_res_[off + i] + self->sub_out_[off + i];
                     });
                 } else {
-                    rmsnorm(ffn_moe_.data(), static_cast<const float *>(L.ffn_post_norm_2.ptr), ffn_moe_.data(), H, T_cur, cfg_.rms_eps);
-                    add_inplace(ffn_mlp_.data(), ffn_moe_.data(), static_cast<size_t>(T_cur) * H);
-                    rmsnorm(ffn_mlp_.data(), static_cast<const float *>(L.ffn_post_norm.ptr), sub_out_.data(), H, T_cur, cfg_.rms_eps);
-                    for (size_t i = 0; i < static_cast<size_t>(T_cur) * H; ++i) cur_[i] = attn_res_[i] + sub_out_[i];
+                    rmsnorm(self->ffn_moe_.data(), static_cast<const float *>(L.ffn_post_norm_2.ptr), self->ffn_moe_.data(), H, T_cur, cfg.rms_eps);
+                    add_inplace(self->ffn_mlp_.data(), self->ffn_moe_.data(), static_cast<size_t>(T_cur) * H);
+                    rmsnorm(self->ffn_mlp_.data(), static_cast<const float *>(L.ffn_post_norm.ptr), self->sub_out_.data(), H, T_cur, cfg.rms_eps);
+                    for (size_t i = 0; i < static_cast<size_t>(T_cur) * H; ++i) self->cur_[i] = self->attn_res_[i] + self->sub_out_[i];
                 }
             });
-        } else {
-            mark(ms_dense, [&]() {
-                rmsnorm_par(attn_res_.data(), static_cast<const float *>(L.ffn_norm.ptr), x_norm_.data(), T_cur);
+        }
+
+        void dense_ffn_block(int il, int T_cur) {
+            const auto & L = self->layers_[il];
+            g4_cpu_prof_mark(prof, ms_dense, [&]() {
+                rmsnorm_par(self->attn_res_.data(), static_cast<const float *>(L.ffn_norm.ptr), self->x_norm_.data(), T_cur);
                 if (T_cur == 1 && (L.n_ff & 31) == 0 && (L.ffn_down.dtype != DType::Q6_K || (L.n_ff & 255) == 0)) {
-                    dense_ffn_geglu_t1(pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
-                                       x_norm_.data(), nullptr, nullptr, sub_out_.data());
-                } else {
-                    const LinearSpec specs[2] = {{&L.ffn_gate, ffn_g_.data()}, {&L.ffn_up, ffn_u_.data()}};
-                    linear_multi(pool_, specs, 2, x_norm_.data(), nullptr, nullptr, T_cur);
-                    geglu_tanh_mul_mt(pool_, ffn_g_.data(), ffn_u_.data(), static_cast<size_t>(T_cur) * L.n_ff);
-                    linear(pool_, L.ffn_down, ffn_g_.data(), nullptr, nullptr, sub_out_.data(), T_cur);
+                    dense_ffn_geglu_t1(self->pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                       self->x_norm_.data(), nullptr, nullptr, self->sub_out_.data());
+                } else if (!RknpuEngine::instance().gated_ffn(&self->pool_, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                                              self->x_norm_.data(), self->sub_out_.data(), T_cur, /*is_geglu=*/true)) {
+                    const LinearSpec specs[2] = {{&L.ffn_gate, self->ffn_g_.data()}, {&L.ffn_up, self->ffn_u_.data()}};
+                    linear_multi(self->pool_, specs, 2, self->x_norm_.data(), nullptr, nullptr, T_cur);
+                    geglu_tanh_mul_mt(self->pool_, self->ffn_g_.data(), self->ffn_u_.data(), static_cast<size_t>(T_cur) * L.n_ff);
+                    linear(self->pool_, L.ffn_down, self->ffn_g_.data(), nullptr, nullptr, self->sub_out_.data(), T_cur);
                 }
             });
-            mark(ms_norm, [&]() {
-                post_norm_add_par(sub_out_.data(), static_cast<const float *>(L.ffn_post_norm.ptr), attn_res_.data(), cur_.data(), T_cur);
+            g4_cpu_prof_mark(prof, ms_norm, [&]() {
+                post_norm_add_par(self->sub_out_.data(), static_cast<const float *>(L.ffn_post_norm.ptr),
+                                  self->attn_res_.data(), self->cur_.data(), T_cur);
             });
         }
 
-        // ---- Per-Layer Embedding (PLE) Gating Block ----
-        if (cfg_.n_embd_per_layer > 0) {
-            mark(ms_ple, [&]() {
-                linear(pool_, L.per_layer_inp_gate, cur_.data(), nullptr, nullptr, ple_gate_.data(), T_cur);
-                for (int ti = 0; ti < T_cur; ++ti) {
-                    const float * ple_il = ple_buf_.data() +
-                        (static_cast<size_t>(ple_tok_off + ti) * cfg_.n_layers + il) * cfg_.n_embd_per_layer;
-                    geglu_tanh_mul(ple_gate_.data() + static_cast<size_t>(ti) * cfg_.n_embd_per_layer,
-                                   ple_il, static_cast<size_t>(cfg_.n_embd_per_layer));
+        void ple_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            g4_cpu_prof_mark(prof, ms_ple, [&]() {
+                linear(self->pool_, L.per_layer_inp_gate, self->cur_.data(), nullptr, nullptr, self->ple_gate_.data(), T_cur);
+                const int ple_dim = cfg.n_embd_per_layer;
+                if (prune_shared_ple && il >= cfg.n_layer_kv_from_start) {
+                    // Shared-KV tail layers (always T_cur == 1 on prefill) read compact tail slice
+                    const size_t sh_off = static_cast<size_t>(T) * ple_layers_all * ple_dim +
+                                          static_cast<size_t>(il - cfg.n_layer_kv_from_start) * ple_dim;
+                    geglu_tanh_mul(self->ple_gate_.data(), self->ple_buf_.data() + sh_off, static_cast<size_t>(ple_dim));
+                } else {
+                    for (int ti = 0; ti < T_cur; ++ti) {
+                        const float * ple_il = self->ple_buf_.data() +
+                            (static_cast<size_t>(ple_tok_off + ti) * ple_layers_all + il) * ple_dim;
+                        geglu_tanh_mul(self->ple_gate_.data() + static_cast<size_t>(ti) * ple_dim,
+                                       ple_il, static_cast<size_t>(ple_dim));
+                    }
                 }
-                linear(pool_, L.per_layer_proj, ple_gate_.data(), nullptr, nullptr, sub_out_.data(), T_cur);
-                post_norm_add_par(sub_out_.data(), static_cast<const float *>(L.per_layer_post_norm.ptr), cur_.data(), cur_.data(), T_cur);
+                linear(self->pool_, L.per_layer_proj, self->ple_gate_.data(), nullptr, nullptr, self->sub_out_.data(), T_cur);
+                post_norm_add_par(self->sub_out_.data(), static_cast<const float *>(L.per_layer_post_norm.ptr),
+                                  self->cur_.data(), self->cur_.data(), T_cur);
             });
         }
 
-        // ---- Layer Output Scale ----
-        if (L.has_output_scale) {
-            mark(ms_norm, [&]() {
-                if (T_cur >= 8 && pool_.num_threads() > 1) {
-                    pool_.parallel_for(T_cur, [&](int t0, int t1, int) {
-                        scale_inplace(cur_.data() + static_cast<size_t>(t0) * H, static_cast<size_t>(t1 - t0) * H, L.layer_output_scale);
-                    });
-                } else {
-                    scale_inplace(cur_.data(), static_cast<size_t>(T_cur) * H, L.layer_output_scale);
-                }
+        void post_layer_scale(int il, int T_cur) {
+            const auto & L = self->layers_[il];
+            if (L.has_output_scale) {
+                g4_cpu_prof_mark(prof, ms_norm, [&]() {
+                    if (T_cur >= 8 && self->pool_.num_threads() > 1) {
+                        self->pool_.parallel_for(T_cur, [&](int t0, int t1, int) {
+                            scale_inplace(self->cur_.data() + static_cast<size_t>(t0) * H,
+                                          static_cast<size_t>(t1 - t0) * H, L.layer_output_scale);
+                        });
+                    } else {
+                        scale_inplace(self->cur_.data(), static_cast<size_t>(T_cur) * H, L.layer_output_scale);
+                    }
+                });
+            }
+        }
+
+        void res_moe_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            // Uses x_norm_ preserved from ffn_pre_norm_2(attn_res) (or ffn_norm(attn_res) on dense layers).
+            if (!L.res_moe_gate_inp.valid()) return;
+            g4_cpu_prof_mark(prof, ms_moe, [&]() {
+                linear(self->pool_, L.res_moe_gate_inp, self->x_norm_.data(), nullptr, nullptr, self->res_router_logits_.data(), T_cur);
+                moe_route_softmax(self->res_router_logits_.data(), self->res_top_ids_.data(), self->res_top_w_.data(),
+                                  T_cur, cfg.res_moe_n_expert, cfg.res_moe_n_expert_used, true, 1.0f);
+                gemma4_moe_ffn(self->pool_, CpuTensor{}, L.res_moe_gate_exps, L.res_moe_up_exps,
+                               L.res_moe_down_exps, nullptr,
+                               self->x_norm_.data(), nullptr, nullptr,
+                               self->res_top_ids_.data(), self->res_top_w_.data(),
+                               self->res_moe_out_.data(), T_cur, cfg.res_moe_n_expert_used);
+                add_inplace(self->cur_.data(), self->res_moe_out_.data(), static_cast<size_t>(T_cur) * H);
             });
         }
-    }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) {
+            hook->on_post_layer(il, -1, self->cur_.data(), T_cur, H, 1, nullptr);
+        }
+    };
+
+    CpuOps ops{this, T, H, prof, prune_shared_ple, ple_layers_all, ple_tok_off, pos_cur, last_pos,
+               ms_qkv, ms_attn, ms_wo, ms_dense, ms_rtr, ms_moe, ms_ple, ms_norm};
+    run_gemma4_layers(ops, cfg_, hook_, 0, cfg_.n_layers, T_cur, prune_prefill, compute_logits);
 
     if (compute_logits && out_logits != nullptr) {
         // 4. Final norm + LM head + final logit softcapping (last token only)
-        mark(ms_head, [&]() {
+        g4_cpu_prof_mark(prof, ms_head, [&]() {
             const float * last_h = cur_.data() + static_cast<size_t>(T_cur - 1) * H;
             rmsnorm(last_h, static_cast<const float *>(output_norm_.ptr), x_norm_.data(), H, 1, cfg_.rms_eps);
             linear(pool_, output_, x_norm_.data(), nullptr, nullptr, out_logits, 1);

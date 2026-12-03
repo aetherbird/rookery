@@ -1123,18 +1123,22 @@ __device__ __forceinline__ float situ_act(float g, float u, float beta, float lb
     return a * b;
 }
 
-// Decode (T < 16): fused gate+up+SiTU on packed gate_up_exps[n_embd, 2*ff, n_expert]
+// Decode (T < 16): fused gate+up+SiTU on packed gate_up_exps[n_embd, 2*ff, n_local_expert]
 __global__ void inkling2_moe_gate_up_situ_decode_kernel(
-    const int4 *          __restrict__ gu_q,     // [n_expert, 2*ff, K/16]
-    const uint16_t *      __restrict__ gu_s,     // [n_expert, 2*ff, K/32]
+    const int4 *          __restrict__ gu_q,     // [n_local_expert, 2*ff, K/16]
+    const uint16_t *      __restrict__ gu_s,     // [n_local_expert, 2*ff, K/32]
     const BlockQ8_1_Act * __restrict__ x_q8,     // [T, K/32]
     const int32_t *       __restrict__ top_ids,  // [T, k_used]
     float *               __restrict__ act,      // [T, k_used, ff]
-    int K_blocks, int ff, int k_used, float beta, float lb) {
+    int K_blocks, int ff, int k_used, float beta, float lb,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ BlockQ8_1_Act s_x[];
     const int t    = blockIdx.z;
     const int slot = blockIdx.y;
+    const int raw_eid = top_ids[t * k_used + slot];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
     const int tid  = threadIdx.y * 32 + threadIdx.x;
     const int nthr = blockDim.y * 32;
 
@@ -1147,7 +1151,6 @@ __global__ void inkling2_moe_gate_up_situ_decode_kernel(
     const int row  = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= ff) return;
     const int lane = threadIdx.x;
-    const int eid  = top_ids[t * k_used + slot];
 
     const size_t exp_stride = static_cast<size_t>(2 * ff) * K_blocks;
     const size_t g_off      = static_cast<size_t>(eid) * exp_stride + static_cast<size_t>(row) * K_blocks;
@@ -1187,13 +1190,14 @@ __global__ void inkling2_moe_gate_up_situ_decode_kernel(
 
 // Decode (T < 16): streaming 1-expert-at-a-time down projection (1.7 KB smem -> 100% occupancy!)
 __global__ void inkling2_moe_down_decode_kernel(
-    const int4 *          __restrict__ dn_q,     // [n_expert, n_embd, ff/16]
-    const uint16_t *      __restrict__ dn_s,     // [n_expert, n_embd, ff/32]
+    const int4 *          __restrict__ dn_q,     // [n_local_expert, n_embd, ff/16]
+    const uint16_t *      __restrict__ dn_s,     // [n_local_expert, n_embd, ff/32]
     const BlockQ8_1_Act * __restrict__ act_q8,   // [T, k_used, ff/32]
     const int32_t *       __restrict__ top_ids,  // [T, k_used]
     const float *         __restrict__ top_w,    // [T, k_used]
     float *               __restrict__ out,      // [T, n_embd]
-    int ff_blocks, int n_embd, int k_used) {
+    int ff_blocks, int n_embd, int k_used,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ BlockQ8_1_Act s_a[];
     const int t    = blockIdx.y;
@@ -1207,14 +1211,16 @@ __global__ void inkling2_moe_down_decode_kernel(
 
     float total = 0.0f;
     for (int slot = 0; slot < k_used; ++slot) {
+        const int raw_eid = top_ids[t * k_used + slot];
+        if (raw_eid < eid_lo || raw_eid >= eid_hi) continue;
+        const int eid = raw_eid - eid_lo;
         const int4 * src = reinterpret_cast<const int4 *>(act_q8 + (static_cast<size_t>(t) * k_used + slot) * ff_blocks);
         int4 *       dst = reinterpret_cast<int4 *>(s_a);
         for (int i = tid; i < n_i4; i += nthr) dst[i] = src[i];
         __syncthreads();
 
         if (row < n_embd) {
-            const int   eid = top_ids[t * k_used + slot];
-            const float ew  = top_w  [t * k_used + slot];
+            const float ew  = top_w[t * k_used + slot];
             const size_t row_off = (static_cast<size_t>(eid) * n_embd + row) * ff_blocks;
             const int4 *     dq = dn_q + row_off * 2;
             const uint16_t * ds = dn_s + row_off;
@@ -1314,32 +1320,32 @@ __global__ void inkling2_group_moe_tokens_kernel(
     const int32_t * __restrict__ top_ids,
     int32_t *       __restrict__ exp_offsets,
     int32_t *       __restrict__ sorted_pairs,
-    int total_pairs, int n_expert, int k_used) {
+    int total_pairs, int n_local_expert, int k_used, int eid_lo, int eid_hi) {
 
     extern __shared__ int32_t s_cnt[];
     const int tid = threadIdx.x;
-    for (int e = tid; e < n_expert; e += blockDim.x) s_cnt[e] = 0;
+    for (int e = tid; e < n_local_expert; e += blockDim.x) s_cnt[e] = 0;
     __syncthreads();
     for (int i = tid; i < total_pairs; i += blockDim.x) {
         int eid = top_ids[i];
-        if (eid >= 0 && eid < n_expert) atomicAdd(&s_cnt[eid], 1);
+        if (eid >= eid_lo && eid < eid_hi) atomicAdd(&s_cnt[eid - eid_lo], 1);
     }
     __syncthreads();
     if (tid == 0) {
         int sum = 0;
-        for (int e = 0; e < n_expert; ++e) {
+        for (int e = 0; e < n_local_expert; ++e) {
             int c = s_cnt[e];
             exp_offsets[e] = sum;
             s_cnt[e] = sum;
             sum += c;
         }
-        exp_offsets[n_expert] = sum;
+        exp_offsets[n_local_expert] = sum;
     }
     __syncthreads();
     for (int i = tid; i < total_pairs; i += blockDim.x) {
         int eid = top_ids[i];
-        if (eid >= 0 && eid < n_expert) {
-            int dst = atomicAdd(&s_cnt[eid], 1);
+        if (eid >= eid_lo && eid < eid_hi) {
+            int dst = atomicAdd(&s_cnt[eid - eid_lo], 1);
             sorted_pairs[dst] = ((i / k_used) << 4) | (i % k_used);
         }
     }
@@ -1526,7 +1532,10 @@ __global__ void inkling2_moe_down_grouped_kernel(
 }
 
 __global__ void inkling2_reduce_slots_kernel(
-    const float * __restrict__ slots, float * __restrict__ out, int n_embd, int k_used) {
+    const float * __restrict__ slots,
+    const int32_t * __restrict__ top_ids,
+    float * __restrict__ out,
+    int n_embd, int k_used, int eid_lo, int eid_hi) {
     if ((n_embd & 3) == 0) {
         const int K4 = n_embd >> 2;
         const int i  = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1534,9 +1543,19 @@ __global__ void inkling2_reduce_slots_kernel(
         if (i >= K4) return;
         const float4 * base = reinterpret_cast<const float4 *>(slots + static_cast<size_t>(t) * k_used * n_embd) + i;
         float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int s = 0; s < k_used; ++s) {
-            const float4 v = base[static_cast<size_t>(s) * K4];
-            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        if (top_ids != nullptr) {
+            const int32_t * tids = top_ids + static_cast<size_t>(t) * k_used;
+            for (int s = 0; s < k_used; ++s) {
+                const int eid = tids[s];
+                if (eid < eid_lo || eid >= eid_hi) continue;
+                const float4 v = base[static_cast<size_t>(s) * K4];
+                sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+            }
+        } else {
+            for (int s = 0; s < k_used; ++s) {
+                const float4 v = base[static_cast<size_t>(s) * K4];
+                sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+            }
         }
         reinterpret_cast<float4 *>(out + static_cast<size_t>(t) * n_embd)[i] = sum;
         return;
@@ -1546,7 +1565,16 @@ __global__ void inkling2_reduce_slots_kernel(
     if (d >= n_embd) return;
     const float * base = slots + static_cast<size_t>(t) * k_used * n_embd + d;
     float sum = 0.0f;
-    for (int s = 0; s < k_used; ++s) sum += base[static_cast<size_t>(s) * n_embd];
+    if (top_ids != nullptr) {
+        const int32_t * tids = top_ids + static_cast<size_t>(t) * k_used;
+        for (int s = 0; s < k_used; ++s) {
+            const int eid = tids[s];
+            if (eid < eid_lo || eid >= eid_hi) continue;
+            sum += base[static_cast<size_t>(s) * n_embd];
+        }
+    } else {
+        for (int s = 0; s < k_used; ++s) sum += base[static_cast<size_t>(s) * n_embd];
+    }
     out[static_cast<size_t>(t) * n_embd + d] = sum;
 }
 
@@ -1662,7 +1690,8 @@ __global__ void inkling2_moe_gate_up_situ_iq4_nl_soa_f16_kernel(
     const int32_t *  __restrict__ top_ids,
     __half2 *        __restrict__ act_h2,
     float *          __restrict__ act_d,
-    int K_blocks, int ff, int k_used, float beta, float lb) {
+    int K_blocks, int ff, int k_used, float beta, float lb,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ uint8_t smem_raw[];
     __shared__ __half2 s_lut256[256];
@@ -1672,6 +1701,9 @@ __global__ void inkling2_moe_gate_up_situ_iq4_nl_soa_f16_kernel(
 
     const int slot = blockIdx.y;
     const int t    = blockIdx.z;
+    const int raw_eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
     const int tid  = threadIdx.y * 32 + threadIdx.x;
     const int nthr = blockDim.y * 32;
 
@@ -1690,7 +1722,6 @@ __global__ void inkling2_moe_gate_up_situ_iq4_nl_soa_f16_kernel(
     const int row      = blockIdx.x * 32 + r_in_cta;
 
     if (row < ff) {
-        const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
         const size_t exp_stride = static_cast<size_t>(2 * ff) * K_blocks;
         const size_t g_off      = static_cast<size_t>(eid) * exp_stride + static_cast<size_t>(row) * K_blocks;
         const size_t u_off      = g_off + static_cast<size_t>(ff) * K_blocks;
@@ -1749,7 +1780,8 @@ __global__ void inkling2_moe_down_iq4_nl_soa_f16_split_kernel(
     const int32_t *  __restrict__ top_ids,
     const float *    __restrict__ top_w,
     float *          __restrict__ down_slots,
-    int ff_blks, int n_embd, int k_used) {
+    int ff_blks, int n_embd, int k_used,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ uint8_t smem_raw[];
     auto * s_ah2 = reinterpret_cast<int4 *>(smem_raw);
@@ -1757,10 +1789,13 @@ __global__ void inkling2_moe_down_iq4_nl_soa_f16_split_kernel(
 
     const int slot = blockIdx.y;
     const int t    = blockIdx.z;
+    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
+    const int raw_eid = top_ids[slot_idx];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
     const int tid  = threadIdx.y * 32 + threadIdx.x;
     const int nthr = blockDim.y * 32;
 
-    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
     const int4 * src_h2 = reinterpret_cast<const int4 *>(act_h2 + slot_idx * ff_blks * 16);
     const int n_i4 = ff_blks * 4;
     for (int i = tid; i < n_i4; i += nthr) s_ah2[i] = src_h2[i];
@@ -1775,8 +1810,7 @@ __global__ void inkling2_moe_down_iq4_nl_soa_f16_split_kernel(
     if (row >= n_embd) return;
 
     const float my_kv = static_cast<float>(kvalues_iq4nl_d[lane & 15]);
-    const int   eid   = top_ids[slot_idx];
-    const float ew    = top_w  [slot_idx];
+    const float ew    = top_w[slot_idx];
     const size_t roff = (static_cast<size_t>(eid) * n_embd + row) * ff_blks;
     const int4 *     dq = dn_q + roff;
     const uint16_t * ds = dn_s + roff;
@@ -2108,12 +2142,16 @@ __global__ void inkling2_moe_gate_up_situ_iq4_nl_soa_dp4a_kernel(
     const BlockQ8_1_Act * __restrict__ x_q8,
     const int32_t *       __restrict__ top_ids,
     float *               __restrict__ act,
-    int K_blocks, int ff, int k_used, float beta, float lb) {
+    int K_blocks, int ff, int k_used, float beta, float lb,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ BlockQ8_1_Act s_x[];
     __shared__ int8_t s_lut16[16];
     const int slot = blockIdx.y;
     const int t    = blockIdx.z;
+    const int raw_eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
     const int tid  = threadIdx.y * 32 + threadIdx.x;
     const int nthr = blockDim.y * 32;
     if (tid < 16) s_lut16[tid] = kvalues_iq4nl_d[tid];
@@ -2129,7 +2167,6 @@ __global__ void inkling2_moe_gate_up_situ_iq4_nl_soa_dp4a_kernel(
     const int row   = (blockIdx.x * blockDim.y + threadIdx.y) * 4 + sub_r;
     if (row >= ff) return;
 
-    const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
     const size_t exp_stride = static_cast<size_t>(2 * ff) * K_blocks;
     const size_t g_off      = static_cast<size_t>(eid) * exp_stride + static_cast<size_t>(row) * K_blocks;
     const size_t u_off      = g_off + static_cast<size_t>(ff) * K_blocks;
@@ -2167,7 +2204,8 @@ __global__ void inkling2_moe_down_iq4_nl_soa_dp4a_kernel(
     const int32_t *       __restrict__ top_ids,
     const float *         __restrict__ top_w,
     float *               __restrict__ out,
-    int ff_blks, int n_embd, int k_used) {
+    int ff_blks, int n_embd, int k_used,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ BlockQ8_1_Act s_a[];
     __shared__ int8_t s_lut16[16];
@@ -2189,7 +2227,9 @@ __global__ void inkling2_moe_down_iq4_nl_soa_dp4a_kernel(
 
     float total = 0.0f;
     for (int slot = 0; slot < k_used; ++slot) {
-        const int   eid  = top_ids[static_cast<size_t>(t) * k_used + slot];
+        const int   raw_eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+        if (raw_eid < eid_lo || raw_eid >= eid_hi) continue;
+        const int   eid  = raw_eid - eid_lo;
         const float ew   = top_w  [static_cast<size_t>(t) * k_used + slot];
         const size_t roff = (static_cast<size_t>(eid) * n_embd + row) * ff_blks;
         const BlockQ8_1_Act * sa = s_a + slot * ff_blks;
@@ -2210,20 +2250,123 @@ __global__ void inkling2_moe_down_iq4_nl_soa_dp4a_kernel(
     if (sub_l == 0) out[static_cast<size_t>(t) * n_embd + row] = total;
 }
 
+__global__ void inkling2_moe_down_iq4_nl_soa_dp4a_split_kernel(
+    const int4 *          __restrict__ dn_q,
+    const uint16_t *      __restrict__ dn_s,
+    const BlockQ8_1_Act * __restrict__ act_q8,
+    const int32_t *       __restrict__ top_ids,
+    const float *         __restrict__ top_w,
+    float *               __restrict__ down_slots,
+    int ff_blks, int n_embd, int k_used,
+    int eid_lo, int eid_hi) {
+
+    extern __shared__ BlockQ8_1_Act s_a[];
+    __shared__ int8_t s_lut16[16];
+    const int slot = blockIdx.y;
+    const int t    = blockIdx.z;
+    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
+    const int raw_eid = top_ids[slot_idx];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
+    const int tid  = threadIdx.y * 32 + threadIdx.x;
+    const int nthr = blockDim.y * 32;
+    if (tid < 16) s_lut16[tid] = kvalues_iq4nl_d[tid];
+    const int n_i4 = (ff_blks * static_cast<int>(sizeof(BlockQ8_1_Act))) / 16;
+    const int4 * src = reinterpret_cast<const int4 *>(act_q8 + slot_idx * ff_blks);
+    int4 *       dst = reinterpret_cast<int4 *>(s_a);
+    for (int i = tid; i < n_i4; i += nthr) dst[i] = src[i];
+    __syncthreads();
+
+    const int lane  = threadIdx.x;
+    const int sub_r = lane >> 2;
+    const int sub_l = lane & 3;
+    const int row   = (blockIdx.x * blockDim.y + threadIdx.y) * 8 + sub_r;
+    if (row >= n_embd) return;
+
+    const float ew    = top_w[slot_idx];
+    const size_t roff = (static_cast<size_t>(eid) * n_embd + row) * ff_blks;
+    float acc = 0.0f;
+    for (int b = sub_l; b < ff_blks; b += 4) {
+        int w_lo[4], w_hi[4];
+        ink2_unpack_iq4_nl_dp4a(__ldg(&dn_q[roff + b]), s_lut16, w_lo, w_hi);
+        const int * a32 = reinterpret_cast<const int *>(s_a[b].qs);
+        int si = 0;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) si = dp4a_s32(w_hi[g], a32[4 + g], dp4a_s32(w_lo[g], a32[g], si));
+        acc += (ink2_half_bits_to_f32(__ldg(&dn_s[roff + b])) * s_a[b].d) * static_cast<float>(si);
+    }
+    acc += __shfl_down_sync(0xffffffffu, acc, 2, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1, 4);
+    if (sub_l == 0) down_slots[slot_idx * n_embd + row] = ew * acc;
+}
+
+__global__ void inkling2_moe_down_q8_0_dp4a_split_kernel(
+    const int4 *          __restrict__ dn_q,
+    const uint16_t *      __restrict__ dn_s,
+    const BlockQ8_1_Act * __restrict__ act_q8,
+    const int32_t *       __restrict__ top_ids,
+    const float *         __restrict__ top_w,
+    float *               __restrict__ down_slots,
+    int ff_blocks, int n_embd, int k_used,
+    int eid_lo, int eid_hi) {
+
+    extern __shared__ BlockQ8_1_Act s_a[];
+    const int slot = blockIdx.y;
+    const int t    = blockIdx.z;
+    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
+    const int raw_eid = top_ids[slot_idx];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
+    const int tid  = threadIdx.y * 32 + threadIdx.x;
+    const int nthr = blockDim.y * 32;
+    const int n_i4 = (ff_blocks * static_cast<int>(sizeof(BlockQ8_1_Act))) / 16;
+    const int4 * src = reinterpret_cast<const int4 *>(act_q8 + slot_idx * ff_blocks);
+    int4 *       dst = reinterpret_cast<int4 *>(s_a);
+    for (int i = tid; i < n_i4; i += nthr) dst[i] = src[i];
+    __syncthreads();
+
+    const int lane   = threadIdx.x;
+    const int sub_r  = lane >> 2; // 8 rows/warp
+    const int sub_l  = lane & 3;
+    const int b_init = sub_l >> 1;
+    const int hb     = sub_l & 1;
+    const int row    = (blockIdx.x * blockDim.y + threadIdx.y) * 8 + sub_r;
+    if (row >= n_embd) return;
+
+    const float ew = top_w[slot_idx];
+    const size_t row_off = (static_cast<size_t>(eid) * n_embd + row) * ff_blocks;
+    const int4 *     dq = dn_q + row_off * 2;
+    const uint16_t * ds = dn_s + row_off;
+
+    float acc = 0.0f;
+    for (int b = b_init; b < ff_blocks; b += 2) {
+        const int4 w4 = __ldg(&dq[b * 2 + hb]);
+        const int4 a4 = reinterpret_cast<const int4 *>(s_a[b].qs)[hb];
+        int si = dp4a_s32(w4.x, a4.x, dp4a_s32(w4.y, a4.y, dp4a_s32(w4.z, a4.z, dp4a_s32(w4.w, a4.w, 0))));
+        acc += (ink2_half_bits_to_f32(__ldg(&ds[b])) * s_a[b].d) * static_cast<float>(si);
+    }
+    acc += __shfl_down_sync(0xffffffffu, acc, 2, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1, 4);
+    if (sub_l == 0) down_slots[slot_idx * n_embd + row] = ew * acc;
+}
+
 template <int BT, int R_PER_WARP>
 __global__ void inkling2_moe_gate_up_grouped_iq4_nl_soa_dp4a_kernel(
     const int4 *          __restrict__ gu_q,
     const uint16_t *      __restrict__ gu_s,
     const BlockQ8_1_Act * __restrict__ x_q8,
-    const int32_t *       __restrict__ exp_offsets,
+    const Ink2TileDesc *  __restrict__ tiles,
+    const int32_t *       __restrict__ n_tiles_ptr,
     const int32_t *       __restrict__ sorted_pairs,
     float *               __restrict__ act,
     int K_blocks, int ff, int k_used, float beta, float lb) {
 
-    const int eid   = blockIdx.y;
-    const int start = exp_offsets[eid];
-    const int end   = exp_offsets[eid + 1];
-    if (start >= end) return;
+    const int tile_idx = blockIdx.y;
+    if (tile_idx >= *n_tiles_ptr) return;
+    const Ink2TileDesc td = tiles[tile_idx];
+    const int eid   = td.eid;
+    const int start = td.start;
+    const int end   = td.start + td.count;
 
     extern __shared__ BlockQ8_1_Act s_x[];
     __shared__ int8_t  s_lut16[16];
@@ -2306,15 +2449,18 @@ __global__ void inkling2_moe_down_grouped_iq4_nl_soa_dp4a_kernel(
     const uint16_t *      __restrict__ dn_s,
     const BlockQ8_1_Act * __restrict__ act_q8,
     const float *         __restrict__ top_w,
-    const int32_t *       __restrict__ exp_offsets,
+    const Ink2TileDesc *  __restrict__ tiles,
+    const int32_t *       __restrict__ n_tiles_ptr,
     const int32_t *       __restrict__ sorted_pairs,
     float *               __restrict__ down_slots,
     int ff_blks, int n_embd, int k_used) {
 
-    const int eid   = blockIdx.y;
-    const int start = exp_offsets[eid];
-    const int end   = exp_offsets[eid + 1];
-    if (start >= end) return;
+    const int tile_idx = blockIdx.y;
+    if (tile_idx >= *n_tiles_ptr) return;
+    const Ink2TileDesc td = tiles[tile_idx];
+    const int eid   = td.eid;
+    const int start = td.start;
+    const int end   = td.start + td.count;
 
     extern __shared__ BlockQ8_1_Act s_a[];
     __shared__ int8_t  s_lut16[16];
@@ -2555,9 +2701,14 @@ __global__ void inkling2_rmsnorm3_f4_1pass_kernel(
 //     - inkling2_loop_ctrl_up_combine_kernel: fuses ctrl_gain + ctrl_forget + loop_combine!
 //     - Batched 3-way Q/K/V versions for T == 1 decode!
 // ============================================================================
+struct Ink2Ptr3V {
+    const void * p[3];
+};
+
+template <bool IS_F16>
 __global__ void inkling2_loop_ctrl_up_combine_kernel(
-    const float * __restrict__ w_gain,   // [n_embd, gate_rank]
-    const float * __restrict__ w_forget, // [n_embd, gate_rank]
+    const void *  __restrict__ w_gain,   // [n_embd, gate_rank] F32 or F16
+    const void *  __restrict__ w_forget, // [n_embd, gate_rank] F32 or F16
     const float * __restrict__ hid,      // [T, gate_rank]
     const float * __restrict__ cur,      // [T, n_embd]
     const float * __restrict__ msg,      // [T, n_embd]
@@ -2577,18 +2728,42 @@ __global__ void inkling2_loop_ctrl_up_combine_kernel(
     const int row   = (blockIdx.x * blockDim.y + threadIdx.y) * 4 + sub_r;
     if (row >= n_embd) return;
 
-    const int K4 = gate_rank >> 2;
-    const auto * g4 = reinterpret_cast<const float4 *>(w_gain   + static_cast<size_t>(row) * gate_rank);
-    const auto * f4 = reinterpret_cast<const float4 *>(w_forget + static_cast<size_t>(row) * gate_rank);
-    const auto * h4 = reinterpret_cast<const float4 *>(s_hid);
-
     float ag = 0.0f, af = 0.0f;
-    for (int k = sub_l; k < K4; k += 8) {
-        const float4 hv = h4[k];
-        const float4 gv = __ldg(&g4[k]);
-        const float4 fv = __ldg(&f4[k]);
-        ag += gv.x * hv.x + gv.y * hv.y + gv.z * hv.z + gv.w * hv.w;
-        af += fv.x * hv.x + fv.y * hv.y + fv.z * hv.z + fv.w * hv.w;
+    if constexpr (IS_F16) {
+        const int K8 = gate_rank >> 3;
+        const auto * g8 = reinterpret_cast<const uint4 *>(static_cast<const __half *>(w_gain)   + static_cast<size_t>(row) * gate_rank);
+        const auto * f8 = reinterpret_cast<const uint4 *>(static_cast<const __half *>(w_forget) + static_cast<size_t>(row) * gate_rank);
+        const auto * h4 = reinterpret_cast<const float4 *>(s_hid);
+        for (int k = sub_l; k < K8; k += 8) {
+            const float4 h0 = h4[k * 2 + 0];
+            const float4 h1 = h4[k * 2 + 1];
+            const uint4 gv  = __ldg(&g8[k]);
+            const uint4 fv  = __ldg(&f8[k]);
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.y));
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.z));
+            const float2 g3 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.w));
+            ag += g0.x * h0.x + g0.y * h0.y + g1.x * h0.z + g1.y * h0.w
+                + g2.x * h1.x + g2.y * h1.y + g3.x * h1.z + g3.y * h1.w;
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.w));
+            af += f0.x * h0.x + f0.y * h0.y + f1.x * h0.z + f1.y * h0.w
+                + f2.x * h1.x + f2.y * h1.y + f3.x * h1.z + f3.y * h1.w;
+        }
+    } else {
+        const int K4 = gate_rank >> 2;
+        const auto * g4 = reinterpret_cast<const float4 *>(static_cast<const float *>(w_gain)   + static_cast<size_t>(row) * gate_rank);
+        const auto * f4 = reinterpret_cast<const float4 *>(static_cast<const float *>(w_forget) + static_cast<size_t>(row) * gate_rank);
+        const auto * h4 = reinterpret_cast<const float4 *>(s_hid);
+        for (int k = sub_l; k < K4; k += 8) {
+            const float4 hv = h4[k];
+            const float4 gv = __ldg(&g4[k]);
+            const float4 fv = __ldg(&f4[k]);
+            ag += gv.x * hv.x + gv.y * hv.y + gv.z * hv.z + gv.w * hv.w;
+            af += fv.x * hv.x + fv.y * hv.y + fv.z * hv.z + fv.w * hv.w;
+        }
     }
     ag += __shfl_down_sync(0xffffffffu, ag, 4); af += __shfl_down_sync(0xffffffffu, af, 4);
     ag += __shfl_down_sync(0xffffffffu, ag, 2); af += __shfl_down_sync(0xffffffffu, af, 2);
@@ -2630,22 +2805,40 @@ __global__ void inkling2_rmsnorm_concat2_3way_kernel(
     reinterpret_cast<float4 *>(dst)[tid] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
 }
 
+template <bool IS_F16>
 __global__ void inkling2_ctrl_down_3way_kernel(
-    Ink2Ptr3 ws, const float * __restrict__ x3, float * __restrict__ y3, int K, int N) {
+    Ink2Ptr3V ws, const float * __restrict__ x3, float * __restrict__ y3, int K, int N) {
     const int row  = blockIdx.x; // 0..63
     const int c    = blockIdx.y; // 0..2 -> 192 CTAs across 56 SMs!
     const int tid  = threadIdx.x; // 0..255
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    const int K4 = K >> 2;
-    const auto * w4 = reinterpret_cast<const float4 *>(ws.p[c] + static_cast<size_t>(row) * K);
-    const auto * x4 = reinterpret_cast<const float4 *>(x3 + static_cast<size_t>(c) * K);
     float acc = 0.0f;
-    for (int k = tid; k < K4; k += 256) {
-        float4 wv = __ldg(&w4[k]);
-        float4 xv = x4[k];
-        acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    if constexpr (IS_F16) {
+        const int K8 = K >> 3;
+        const auto * w8 = reinterpret_cast<const uint4 *>(static_cast<const __half *>(ws.p[c]) + static_cast<size_t>(row) * K);
+        const auto * x4 = reinterpret_cast<const float4 *>(x3 + static_cast<size_t>(c) * K);
+        for (int k = tid; k < K8; k += 256) {
+            const uint4 wv  = __ldg(&w8[k]);
+            const float4 x0 = x4[k * 2 + 0];
+            const float4 x1 = x4[k * 2 + 1];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.w));
+            acc += f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w
+                 + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z + f3.y * x1.w;
+        }
+    } else {
+        const int K4 = K >> 2;
+        const auto * w4 = reinterpret_cast<const float4 *>(static_cast<const float *>(ws.p[c]) + static_cast<size_t>(row) * K);
+        const auto * x4 = reinterpret_cast<const float4 *>(x3 + static_cast<size_t>(c) * K);
+        for (int k = tid; k < K4; k += 256) {
+            float4 wv = __ldg(&w4[k]);
+            float4 xv = x4[k];
+            acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
     }
     acc = warp_sum(acc);
     __shared__ float s_red[8];
@@ -2658,9 +2851,10 @@ __global__ void inkling2_ctrl_down_3way_kernel(
     }
 }
 
+template <bool IS_F16>
 __global__ void inkling2_loop_ctrl_up_combine_3way_kernel(
-    const float * __restrict__ wg0, const float * __restrict__ wg1, const float * __restrict__ wg2,
-    const float * __restrict__ wf0, const float * __restrict__ wf1, const float * __restrict__ wf2,
+    const void * __restrict__ wg0, const void * __restrict__ wg1, const void * __restrict__ wg2,
+    const void * __restrict__ wf0, const void * __restrict__ wf1, const void * __restrict__ wf2,
     const float * __restrict__ hid3,
     const float * __restrict__ cur0, const float * __restrict__ cur1, const float * __restrict__ cur2,
     const float * __restrict__ msg0, const float * __restrict__ msg1, const float * __restrict__ msg2,
@@ -2679,20 +2873,44 @@ __global__ void inkling2_loop_ctrl_up_combine_3way_kernel(
     const int row   = (blockIdx.x * blockDim.y + threadIdx.y) * 4 + sub_r;
     if (row >= n_embd) return;
 
-    const float * wgp = (c == 0) ? wg0 : ((c == 1) ? wg1 : wg2);
-    const float * wfp = (c == 0) ? wf0 : ((c == 1) ? wf1 : wf2);
-    const int K4 = gate_rank >> 2;
-    const auto * g4 = reinterpret_cast<const float4 *>(wgp + static_cast<size_t>(row) * gate_rank);
-    const auto * f4 = reinterpret_cast<const float4 *>(wfp + static_cast<size_t>(row) * gate_rank);
-    const auto * h4 = reinterpret_cast<const float4 *>(s_hid);
-
+    const void * wgp = (c == 0) ? wg0 : ((c == 1) ? wg1 : wg2);
+    const void * wfp = (c == 0) ? wf0 : ((c == 1) ? wf1 : wf2);
     float ag = 0.0f, af = 0.0f;
-    for (int k = sub_l; k < K4; k += 8) {
-        const float4 hv = h4[k];
-        const float4 gv = __ldg(&g4[k]);
-        const float4 fv = __ldg(&f4[k]);
-        ag += gv.x * hv.x + gv.y * hv.y + gv.z * hv.z + gv.w * hv.w;
-        af += fv.x * hv.x + fv.y * hv.y + fv.z * hv.z + fv.w * hv.w;
+    if constexpr (IS_F16) {
+        const int K8 = gate_rank >> 3;
+        const auto * g8 = reinterpret_cast<const uint4 *>(static_cast<const __half *>(wgp) + static_cast<size_t>(row) * gate_rank);
+        const auto * f8 = reinterpret_cast<const uint4 *>(static_cast<const __half *>(wfp) + static_cast<size_t>(row) * gate_rank);
+        const auto * h4 = reinterpret_cast<const float4 *>(s_hid);
+        for (int k = sub_l; k < K8; k += 8) {
+            const float4 h0 = h4[k * 2 + 0];
+            const float4 h1 = h4[k * 2 + 1];
+            const uint4 gv  = __ldg(&g8[k]);
+            const uint4 fv  = __ldg(&f8[k]);
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.y));
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.z));
+            const float2 g3 = __half22float2(*reinterpret_cast<const __half2 *>(&gv.w));
+            ag += g0.x * h0.x + g0.y * h0.y + g1.x * h0.z + g1.y * h0.w
+                + g2.x * h1.x + g2.y * h1.y + g3.x * h1.z + g3.y * h1.w;
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&fv.w));
+            af += f0.x * h0.x + f0.y * h0.y + f1.x * h0.z + f1.y * h0.w
+                + f2.x * h1.x + f2.y * h1.y + f3.x * h1.z + f3.y * h1.w;
+        }
+    } else {
+        const int K4 = gate_rank >> 2;
+        const auto * g4 = reinterpret_cast<const float4 *>(static_cast<const float *>(wgp) + static_cast<size_t>(row) * gate_rank);
+        const auto * f4 = reinterpret_cast<const float4 *>(static_cast<const float *>(wfp) + static_cast<size_t>(row) * gate_rank);
+        const auto * h4 = reinterpret_cast<const float4 *>(s_hid);
+        for (int k = sub_l; k < K4; k += 8) {
+            const float4 hv = h4[k];
+            const float4 gv = __ldg(&g4[k]);
+            const float4 fv = __ldg(&f4[k]);
+            ag += gv.x * hv.x + gv.y * hv.y + gv.z * hv.z + gv.w * hv.w;
+            af += fv.x * hv.x + fv.y * hv.y + fv.z * hv.z + fv.w * hv.w;
+        }
     }
     ag += __shfl_down_sync(0xffffffffu, ag, 4); af += __shfl_down_sync(0xffffffffu, af, 4);
     ag += __shfl_down_sync(0xffffffffu, ag, 2); af += __shfl_down_sync(0xffffffffu, af, 2);
@@ -3723,27 +3941,37 @@ __global__ void inkling2_sigmoid_gate_quant_q8_1_kernel(
     }
 }
 
-// High-occupancy F32 GEMV for MoE router (N=128, K=2304 -> 64 CTAs of 2 warps on 56 SMs!)
+// High-occupancy F32 GEMV for MoE router (N=128, K=2304 -> 128 CTAs of 128 threads = 4 warps/CTA on 56 SMs!)
 __global__ void inkling2_router_gemv_f32_kernel(
     const float * __restrict__ W,
     const float * __restrict__ X,
     float *       __restrict__ Y,
     int K, int N) {
-    const int row  = blockIdx.x * blockDim.y + threadIdx.y;
+    const int row  = blockIdx.x;
     const int t    = blockIdx.y;
     if (row >= N) return;
-    const int lane = threadIdx.x;
+    const int tid  = threadIdx.x; // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const int K4   = K >> 2;
     const auto * w4 = reinterpret_cast<const float4 *>(W + static_cast<size_t>(row) * K);
     const auto * x4 = reinterpret_cast<const float4 *>(X + static_cast<size_t>(t) * K);
     float acc = 0.0f;
-    for (int k = lane; k < K4; k += 32) {
+    for (int k = tid; k < K4; k += 128) {
         const float4 wv = __ldg(&w4[k]);
         const float4 xv = x4[k];
         acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
     }
     acc = warp_sum(acc);
-    if (lane == 0) Y[static_cast<size_t>(t) * N + row] = acc;
+    __shared__ float s_red[4];
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 4) ? s_red[lane] : 0.0f;
+        tot += __shfl_down_sync(0xffffffffu, tot, 2, 4);
+        tot += __shfl_down_sync(0xffffffffu, tot, 1, 4);
+        if (lane == 0) Y[static_cast<size_t>(t) * N + row] = tot;
+    }
 }
 
 // Fast sm_60 FP16 Q8_0 dequant + F32<->F16 cast helpers for P100 18.7 TFLOPS cublasHgemm prefill!
@@ -3977,9 +4205,13 @@ void launch_inkling2_loop_ctrl_up_combine(
     const int n_embd    = static_cast<int>(W_gain.ne[1]);
     constexpr int wpb = 8;
     const size_t smem = static_cast<size_t>(gate_rank) * sizeof(float);
-    inkling2_loop_ctrl_up_combine_kernel<<<dim3((n_embd + wpb * 4 - 1) / (wpb * 4), T), dim3(32, wpb), smem, stream>>>(
-        static_cast<const float *>(W_gain.ptr), static_cast<const float *>(W_forget.ptr),
-        d_hid, d_cur, d_msg, d_out, n_embd, gate_rank);
+    if (W_gain.dtype == DType::F16 && W_forget.dtype == DType::F16 && (gate_rank & 7) == 0) {
+        inkling2_loop_ctrl_up_combine_kernel<true><<<dim3((n_embd + wpb * 4 - 1) / (wpb * 4), T), dim3(32, wpb), smem, stream>>>(
+            W_gain.ptr, W_forget.ptr, d_hid, d_cur, d_msg, d_out, n_embd, gate_rank);
+    } else {
+        inkling2_loop_ctrl_up_combine_kernel<false><<<dim3((n_embd + wpb * 4 - 1) / (wpb * 4), T), dim3(32, wpb), smem, stream>>>(
+            W_gain.ptr, W_forget.ptr, d_hid, d_cur, d_msg, d_out, n_embd, gate_rank);
+    }
 }
 
 void launch_inkling2_loop_ctrl_qkv_decode(
@@ -3991,22 +4223,27 @@ void launch_inkling2_loop_ctrl_qkv_decode(
     int n_embd, int gate_rank, float eps, cudaStream_t stream) {
     Ink2Ptr3 ins  = {{d_in0, d_in1, d_in2}};
     Ink2Ptr3 msgs = {{d_msg0, d_msg1, d_msg2}};
-    Ink2Ptr3 wd   = {{static_cast<const float *>(ctrl_down[0].ptr),
-                      static_cast<const float *>(ctrl_down[1].ptr),
-                      static_cast<const float *>(ctrl_down[2].ptr)}};
-    Ink2Ptr3 wg   = {{static_cast<const float *>(ctrl_gain[0].ptr),
-                      static_cast<const float *>(ctrl_gain[1].ptr),
-                      static_cast<const float *>(ctrl_gain[2].ptr)}};
-    Ink2Ptr3 wf   = {{static_cast<const float *>(ctrl_forget[0].ptr),
-                      static_cast<const float *>(ctrl_forget[1].ptr),
-                      static_cast<const float *>(ctrl_forget[2].ptr)}};
+    Ink2Ptr3V wd  = {{ctrl_down[0].ptr, ctrl_down[1].ptr, ctrl_down[2].ptr}};
     const int n4 = n_embd >> 2;
     inkling2_rmsnorm_concat2_3way_kernel<<<dim3(3, 2), n4, 0, stream>>>(ins, msgs, d_ctrl_in3, n_embd, eps);
-    inkling2_ctrl_down_3way_kernel<<<dim3(gate_rank, 3), 256, 0, stream>>>(wd, d_ctrl_in3, d_ctrl_hid3, 2 * n_embd, gate_rank);
+    if (ctrl_down[0].dtype == DType::F16 && ((2 * n_embd) & 7) == 0) {
+        inkling2_ctrl_down_3way_kernel<true><<<dim3(gate_rank, 3), 256, 0, stream>>>(wd, d_ctrl_in3, d_ctrl_hid3, 2 * n_embd, gate_rank);
+    } else {
+        inkling2_ctrl_down_3way_kernel<false><<<dim3(gate_rank, 3), 256, 0, stream>>>(wd, d_ctrl_in3, d_ctrl_hid3, 2 * n_embd, gate_rank);
+    }
     constexpr int wpb = 8;
-    inkling2_loop_ctrl_up_combine_3way_kernel<<<dim3((n_embd + wpb * 4 - 1) / (wpb * 4), 3), dim3(32, wpb), static_cast<size_t>(gate_rank) * sizeof(float), stream>>>(
-        wg.p[0], wg.p[1], wg.p[2], wf.p[0], wf.p[1], wf.p[2], d_ctrl_hid3,
-        d_in0, d_in1, d_in2, d_msg0, d_msg1, d_msg2, d_out0, d_out1, d_out2, n_embd, gate_rank);
+    const size_t smem = static_cast<size_t>(gate_rank) * sizeof(float);
+    if (ctrl_gain[0].dtype == DType::F16 && ctrl_forget[0].dtype == DType::F16 && (gate_rank & 7) == 0) {
+        inkling2_loop_ctrl_up_combine_3way_kernel<true><<<dim3((n_embd + wpb * 4 - 1) / (wpb * 4), 3), dim3(32, wpb), smem, stream>>>(
+            ctrl_gain[0].ptr, ctrl_gain[1].ptr, ctrl_gain[2].ptr,
+            ctrl_forget[0].ptr, ctrl_forget[1].ptr, ctrl_forget[2].ptr,
+            d_ctrl_hid3, d_in0, d_in1, d_in2, d_msg0, d_msg1, d_msg2, d_out0, d_out1, d_out2, n_embd, gate_rank);
+    } else {
+        inkling2_loop_ctrl_up_combine_3way_kernel<false><<<dim3((n_embd + wpb * 4 - 1) / (wpb * 4), 3), dim3(32, wpb), smem, stream>>>(
+            ctrl_gain[0].ptr, ctrl_gain[1].ptr, ctrl_gain[2].ptr,
+            ctrl_forget[0].ptr, ctrl_forget[1].ptr, ctrl_forget[2].ptr,
+            d_ctrl_hid3, d_in0, d_in1, d_in2, d_msg0, d_msg1, d_msg2, d_out0, d_out1, d_out2, n_embd, gate_rank);
+    }
 }
 
 void launch_inkling2_qkv_fused_q8_0(
@@ -4224,8 +4461,7 @@ void launch_inkling2_router_gemv_f32(
     const DeviceTensor & W, const float * d_x, float * d_y, int T, cudaStream_t stream) {
     const int K = static_cast<int>(W.ne[0]);
     const int N = static_cast<int>(W.ne[1]);
-    constexpr int wpb = 2; // 64 CTAs for N=128 -> saturates all 56 SMs on P100!
-    inkling2_router_gemv_f32_kernel<<<dim3((N + wpb - 1) / wpb, T), dim3(32, wpb), 0, stream>>>(
+    inkling2_router_gemv_f32_kernel<<<dim3(N, T), 128, 0, stream>>>(
         static_cast<const float *>(W.ptr), d_x, d_y, K, N);
 }
 
@@ -4616,18 +4852,210 @@ void launch_inkling2_sigmoid_gate_mul(float * d_x, const float * d_gate, int64_t
     inkling2_sigmoid_gate_mul_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_x, d_gate, n);
 }
 
+// Native sm_60 (half2 0x6400-PRMT) Q8_0 SoA MoE Decode (T < 16):
+// Fuses gate+up+SiTU+inline contiguous FP16 quantization directly into (act_h2, act_d)!
+__global__ void inkling2_moe_gate_up_situ_q8_0_soa_f16_dec_kernel(
+    const int4 *     __restrict__ gu_q,
+    const uint16_t * __restrict__ gu_s,
+    const __half2 *  __restrict__ x_h2,
+    const float *    __restrict__ x_d,
+    const int32_t *  __restrict__ top_ids,
+    __half2 *        __restrict__ act_h2,
+    float *          __restrict__ act_d,
+    int K_blocks, int ff, int k_used, float beta, float lb,
+    int eid_lo, int eid_hi) {
+
+    extern __shared__ uint8_t smem_raw[];
+    __shared__ float s_act[32];
+    auto * s_xh2 = reinterpret_cast<__half2 *>(smem_raw);
+    auto * s_xd  = reinterpret_cast<float *>(s_xh2 + K_blocks * 16);
+
+    const int slot = blockIdx.y;
+    const int t    = blockIdx.z;
+    const int raw_eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
+    const int tid  = threadIdx.y * 32 + threadIdx.x;
+    const int nthr = blockDim.y * 32;
+
+    const int4 * src_h2 = reinterpret_cast<const int4 *>(x_h2 + static_cast<size_t>(t) * K_blocks * 16);
+    const int n_i4 = K_blocks * 4;
+    for (int i = tid; i < n_i4; i += nthr) reinterpret_cast<int4 *>(s_xh2)[i] = src_h2[i];
+    const float * src_d = x_d + static_cast<size_t>(t) * K_blocks;
+    for (int i = tid; i < K_blocks; i += nthr) s_xd[i] = src_d[i];
+    __syncthreads();
+
+    const int lane     = threadIdx.x;
+    const int sub_r    = lane >> 3; // 0..3 (4 rows/warp -> 32 rows/CTA)
+    const int sub_l    = lane & 7;  // 0..7
+    const int b_init   = sub_l >> 1; // 0..3
+    const int hb       = sub_l & 1;  // 0..1
+    const int r_in_cta = threadIdx.y * 4 + sub_r;
+    const int row      = blockIdx.x * 32 + r_in_cta;
+
+    if (row < ff) {
+        const size_t exp_stride = static_cast<size_t>(2 * ff) * K_blocks;
+        const size_t g_off      = static_cast<size_t>(eid) * exp_stride + static_cast<size_t>(row) * K_blocks;
+        const size_t u_off      = g_off + static_cast<size_t>(ff) * K_blocks;
+        const int4 *     gq = gu_q + g_off * 2;
+        const uint16_t * gs = gu_s + g_off;
+        const int4 *     uq = gu_q + u_off * 2;
+        const uint16_t * us = gu_s + u_off;
+        const __half2 neg1152 = __floats2half2_rn(-1152.0f, -1152.0f);
+
+        float ag = 0.0f, au = 0.0f;
+        for (int b = b_init; b < K_blocks; b += 4) {
+            const int4 gw4 = __ldg(&gq[b * 2 + hb]);
+            const int4 uw4 = __ldg(&uq[b * 2 + hb]);
+            const float gd = ink2_half_bits_to_f32(__ldg(&gs[b]));
+            const float ud = ink2_half_bits_to_f32(__ldg(&us[b]));
+            const float xd = s_xd[b];
+            const __half2 * xj = s_xh2 + b * 16 + hb * 8;
+            const __half2 x0 = xj[0], x1 = xj[1], x2 = xj[2], x3 = xj[3];
+            const __half2 x4 = xj[4], x5 = xj[5], x6 = xj[6], x7 = xj[7];
+
+            const uint32_t gu0 = static_cast<uint32_t>(gw4.x) ^ 0x80808080u;
+            const uint32_t gu1 = static_cast<uint32_t>(gw4.y) ^ 0x80808080u;
+            const uint32_t gu2 = static_cast<uint32_t>(gw4.z) ^ 0x80808080u;
+            const uint32_t gu3 = static_cast<uint32_t>(gw4.w) ^ 0x80808080u;
+            __half2 ga = ink2_hmul2(ink2_hadd2(ink2_i8x2_to_h2_lo(gu0), neg1152), x0);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(gu0), neg1152), x1, ga);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(gu1), neg1152), x2, ga);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(gu1), neg1152), x3, ga);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(gu2), neg1152), x4, ga);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(gu2), neg1152), x5, ga);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(gu3), neg1152), x6, ga);
+            ga = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(gu3), neg1152), x7, ga);
+
+            const uint32_t uu0 = static_cast<uint32_t>(uw4.x) ^ 0x80808080u;
+            const uint32_t uu1 = static_cast<uint32_t>(uw4.y) ^ 0x80808080u;
+            const uint32_t uu2 = static_cast<uint32_t>(uw4.z) ^ 0x80808080u;
+            const uint32_t uu3 = static_cast<uint32_t>(uw4.w) ^ 0x80808080u;
+            __half2 ua = ink2_hmul2(ink2_hadd2(ink2_i8x2_to_h2_lo(uu0), neg1152), x0);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(uu0), neg1152), x1, ua);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(uu1), neg1152), x2, ua);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(uu1), neg1152), x3, ua);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(uu2), neg1152), x4, ua);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(uu2), neg1152), x5, ua);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(uu3), neg1152), x6, ua);
+            ua = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(uu3), neg1152), x7, ua);
+
+            const float2 gf = __half22float2(ga), uf = __half22float2(ua);
+            ag += (gd * xd) * (gf.x + gf.y);
+            au += (ud * xd) * (uf.x + uf.y);
+        }
+        ag += __shfl_down_sync(0xffffffffu, ag, 4, 8); au += __shfl_down_sync(0xffffffffu, au, 4, 8);
+        ag += __shfl_down_sync(0xffffffffu, ag, 2, 8); au += __shfl_down_sync(0xffffffffu, au, 2, 8);
+        ag += __shfl_down_sync(0xffffffffu, ag, 1, 8); au += __shfl_down_sync(0xffffffffu, au, 1, 8);
+        if (sub_l == 0) s_act[r_in_cta] = situ_act(ag, au, beta, lb);
+    } else if (sub_l == 0) {
+        s_act[r_in_cta] = 0.0f;
+    }
+    __syncthreads();
+
+    if (threadIdx.y == 0) {
+        const float v     = s_act[lane];
+        const float amax  = __shfl_sync(0xffffffffu, warp_max(fabsf(v)), 0);
+        const float inv   = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+        const float vn    = v * inv;
+        const float vn_hi = __shfl_down_sync(0xffffffffu, vn, 1);
+        const int ff_blks = ff >> 5;
+        const size_t blk_out = (static_cast<size_t>(t) * k_used + slot) * ff_blks + blockIdx.x;
+        if ((lane & 1) == 0) {
+            act_h2[blk_out * 16 + (lane >> 1)] = __halves2half2(__float2half_rn(vn), __float2half_rn(vn_hi));
+        }
+        if (lane == 0) act_d[blk_out] = amax;
+    }
+}
+
+__global__ void inkling2_moe_down_q8_0_soa_f16_split_dec_kernel(
+    const int4 *     __restrict__ dn_q,
+    const uint16_t * __restrict__ dn_s,
+    const __half2 *  __restrict__ act_h2,
+    const float *    __restrict__ act_d,
+    const int32_t *  __restrict__ top_ids,
+    const float *    __restrict__ top_w,
+    float *          __restrict__ down_slots,
+    int ff_blks, int n_embd, int k_used,
+    int eid_lo, int eid_hi) {
+
+    extern __shared__ uint8_t smem_raw[];
+    auto * s_ah2 = reinterpret_cast<__half2 *>(smem_raw);
+    auto * s_ad  = reinterpret_cast<float *>(s_ah2 + ff_blks * 16);
+
+    const int slot = blockIdx.y;
+    const int t    = blockIdx.z;
+    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
+    const int raw_eid = top_ids[slot_idx];
+    if (raw_eid < eid_lo || raw_eid >= eid_hi) return;
+    const int eid  = raw_eid - eid_lo;
+    const int tid  = threadIdx.y * 32 + threadIdx.x;
+    const int nthr = blockDim.y * 32;
+
+    const int4 * src_h2 = reinterpret_cast<const int4 *>(act_h2 + slot_idx * ff_blks * 16);
+    const int n_i4 = ff_blks * 4;
+    for (int i = tid; i < n_i4; i += nthr) reinterpret_cast<int4 *>(s_ah2)[i] = src_h2[i];
+    const float * src_d = act_d + slot_idx * ff_blks;
+    for (int i = tid; i < ff_blks; i += nthr) s_ad[i] = src_d[i];
+    __syncthreads();
+
+    const int lane   = threadIdx.x;
+    const int sub_r  = lane >> 2; // 0..7 (8 rows/warp)
+    const int sub_l  = lane & 3;  // 0..3
+    const int b_init = sub_l >> 1; // 0..1
+    const int hb     = sub_l & 1;  // 0..1
+    const int row    = (blockIdx.x * blockDim.y + threadIdx.y) * 8 + sub_r;
+    if (row >= n_embd) return;
+
+    const float ew    = top_w[slot_idx];
+    const size_t roff = (static_cast<size_t>(eid) * n_embd + row) * ff_blks;
+    const int4 *     dq = dn_q + roff * 2;
+    const uint16_t * ds = dn_s + roff;
+    const __half2 neg1152 = __floats2half2_rn(-1152.0f, -1152.0f);
+
+    float acc = 0.0f;
+    for (int b = b_init; b < ff_blks; b += 2) {
+        const int4 w4  = __ldg(&dq[b * 2 + hb]);
+        const float wd = ink2_half_bits_to_f32(__ldg(&ds[b]));
+        const __half2 * aj = s_ah2 + b * 16 + hb * 8;
+        const uint32_t u0 = static_cast<uint32_t>(w4.x) ^ 0x80808080u;
+        const uint32_t u1 = static_cast<uint32_t>(w4.y) ^ 0x80808080u;
+        const uint32_t u2 = static_cast<uint32_t>(w4.z) ^ 0x80808080u;
+        const uint32_t u3 = static_cast<uint32_t>(w4.w) ^ 0x80808080u;
+        __half2 ha = ink2_hmul2(ink2_hadd2(ink2_i8x2_to_h2_lo(u0), neg1152), aj[0]);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(u0), neg1152), aj[1], ha);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(u1), neg1152), aj[2], ha);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(u1), neg1152), aj[3], ha);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(u2), neg1152), aj[4], ha);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(u2), neg1152), aj[5], ha);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_lo(u3), neg1152), aj[6], ha);
+        ha = ink2_hfma2(ink2_hadd2(ink2_i8x2_to_h2_hi(u3), neg1152), aj[7], ha);
+        const float2 hf = __half22float2(ha);
+        acc += (wd * s_ad[b]) * (hf.x + hf.y);
+    }
+    acc += __shfl_down_sync(0xffffffffu, acc, 2, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1, 4);
+    if (sub_l == 0) down_slots[slot_idx * n_embd + row] = ew * acc;
+}
+
 void launch_inkling2_moe_ffn(
     cublasHandle_t,
     const DeviceTensor & gate_up_exps, const DeviceTensor & down_exps,
     const float * d_x, const int32_t * d_top_ids, const float * d_top_w,
     float * d_out, void * d_scratch, size_t scratch_bytes,
-    int T, int k_used, float situ_beta, float situ_linear_beta, cudaStream_t stream) {
+    int T, int k_used, float situ_beta, float situ_linear_beta, cudaStream_t stream,
+    int eid_lo, int eid_hi) {
+
+    const int n_local_expert = static_cast<int>(gate_up_exps.ne[2]);
+    const bool is_sliced     = (eid_lo > 0 || eid_hi >= 0);
+    if (eid_hi < 0) eid_hi   = eid_lo + n_local_expert;
+    const int32_t * red_ids  = is_sliced ? d_top_ids : nullptr;
 
     if (gate_up_exps.dtype == DType::IQ4_NL && gate_up_exps.is_soa &&
         down_exps.dtype == DType::IQ4_NL && down_exps.is_soa) {
         const int K        = static_cast<int>(gate_up_exps.ne[0]);
         const int ff       = static_cast<int>(gate_up_exps.ne[1]) / 2;
-        const int n_expert = static_cast<int>(gate_up_exps.ne[2]);
+        const int n_expert = n_local_expert;
         const int K_blocks = K >> 5;
         const int ff_blks  = ff >> 5;
 
@@ -4676,7 +5104,7 @@ void launch_inkling2_moe_ffn(
                 auto * down_slots   = reinterpret_cast<float   *>(rbase + off_b + sp_b + tl_b + nt_b);
 
                 inkling2_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), stream>>>(
-                    d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used);
+                    d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used, eid_lo, eid_hi);
                 inkling2_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(
                     exp_offsets, tiles, n_tiles_ptr, n_expert, BT_GU);
 
@@ -4699,7 +5127,8 @@ void launch_inkling2_moe_ffn(
                         ff_blks, K, k_used);
 
                 const int red_n = ((K & 3) == 0) ? (K >> 2) : K;
-                inkling2_reduce_slots_kernel<<<dim3((red_n + 255) / 256, T), 256, 0, stream>>>(down_slots, d_out, K, k_used);
+                inkling2_reduce_slots_kernel<<<dim3((red_n + 255) / 256, T), 256, 0, stream>>>(
+                    down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
                 return;
             }
 
@@ -4708,17 +5137,18 @@ void launch_inkling2_moe_ffn(
             const size_t dec_gu_smem = static_cast<size_t>(K_blocks) * (16 * sizeof(__half2) + sizeof(float));
             inkling2_moe_gate_up_situ_iq4_nl_soa_f16_kernel
                 <<<dim3((ff + 31) / 32, k_used, T), dim3(32, wpb_gu), dec_gu_smem, stream>>>(
-                    gu_q, gu_s, x_h2, x_d, d_top_ids, a_h2, a_d, K_blocks, ff, k_used, situ_beta, situ_linear_beta);
+                    gu_q, gu_s, x_h2, x_d, d_top_ids, a_h2, a_d, K_blocks, ff, k_used, situ_beta, situ_linear_beta, eid_lo, eid_hi);
 
             auto * down_slots = reinterpret_cast<float *>(rest);
             constexpr int wpb_dn = 4;
             const size_t dec_dn_smem = static_cast<size_t>(ff_blks) * (16 * sizeof(__half2) + sizeof(float));
             inkling2_moe_down_iq4_nl_soa_f16_split_kernel
                 <<<dim3((K + wpb_dn * 8 - 1) / (wpb_dn * 8), k_used, T), dim3(32, wpb_dn), dec_dn_smem, stream>>>(
-                    dn_q, dn_s, a_h2, a_d, d_top_ids, d_top_w, down_slots, ff_blks, K, k_used);
+                    dn_q, dn_s, a_h2, a_d, d_top_ids, d_top_w, down_slots, ff_blks, K, k_used, eid_lo, eid_hi);
 
             const int red_n = ((K & 3) == 0) ? (K >> 2) : K;
-            inkling2_reduce_slots_kernel<<<dim3((red_n + 63) / 64, T), 64, 0, stream>>>(down_slots, d_out, K, k_used);
+            inkling2_reduce_slots_kernel<<<dim3((red_n + 63) / 64, T), 64, 0, stream>>>(
+                down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
             return;
         }
 
@@ -4736,34 +5166,46 @@ void launch_inkling2_moe_ffn(
         constexpr int BT_DN = 12, R_DN = 2;
         const size_t gu_smem = static_cast<size_t>(BT_GU) * K_blocks * sizeof(BlockQ8_1_Act);
         const size_t dn_smem = static_cast<size_t>(BT_DN) * ff_blks  * sizeof(BlockQ8_1_Act);
+        const int max_tiles_gu = (T * k_used + BT_GU - 1) / BT_GU + n_expert;
+        const int max_tiles_dn = (T * k_used + BT_DN - 1) / BT_DN + n_expert;
         const size_t off_b   = align256(static_cast<size_t>(n_expert + 1) * sizeof(int32_t));
         const size_t sp_b    = align256(static_cast<size_t>(T) * k_used * sizeof(int32_t));
+        const size_t tl_b    = align256(static_cast<size_t>(std::max(max_tiles_gu, max_tiles_dn)) * sizeof(Ink2TileDesc));
+        const size_t nt_b    = 256;
         const size_t sl_b    = align256(static_cast<size_t>(T) * k_used * K * sizeof(float));
 
         if (T >= 16 && n_expert <= 512 && k_used <= 16 &&
-            gu_smem <= 48000 && dn_smem <= 48000 && (off_b + sp_b + sl_b <= rem_b)) {
-            auto * exp_offsets  = reinterpret_cast<int32_t *>(rest);
-            auto * sorted_pairs = reinterpret_cast<int32_t *>(static_cast<uint8_t *>(rest) + off_b);
-            auto * down_slots   = reinterpret_cast<float   *>(static_cast<uint8_t *>(rest) + off_b + sp_b);
+            gu_smem <= 48000 && dn_smem <= 48000 && (off_b + sp_b + tl_b + nt_b + sl_b <= rem_b)) {
+            auto * rbase        = static_cast<uint8_t *>(rest);
+            auto * exp_offsets  = reinterpret_cast<int32_t *>(rbase);
+            auto * sorted_pairs = reinterpret_cast<int32_t *>(rbase + off_b);
+            auto * tiles        = reinterpret_cast<Ink2TileDesc *>(rbase + off_b + sp_b);
+            auto * n_tiles_ptr  = reinterpret_cast<int32_t *>(rbase + off_b + sp_b + tl_b);
+            auto * down_slots   = reinterpret_cast<float   *>(rbase + off_b + sp_b + tl_b + nt_b);
 
             inkling2_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), stream>>>(
-                d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used);
+                d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used, eid_lo, eid_hi);
+            inkling2_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(
+                exp_offsets, tiles, n_tiles_ptr, n_expert, BT_GU);
 
             constexpr int wpb_gu = 8;
             constexpr int rows_gu = wpb_gu * 4 * R_GU;
             inkling2_moe_gate_up_grouped_iq4_nl_soa_dp4a_kernel<BT_GU, R_GU>
-                <<<dim3((ff + rows_gu - 1) / rows_gu, n_expert), dim3(32, wpb_gu), gu_smem, stream>>>(
-                    gu_q, gu_s, xq8, exp_offsets, sorted_pairs, act, K_blocks, ff, k_used, situ_beta, situ_linear_beta);
+                <<<dim3((ff + rows_gu - 1) / rows_gu, max_tiles_gu), dim3(32, wpb_gu), gu_smem, stream>>>(
+                    gu_q, gu_s, xq8, tiles, n_tiles_ptr, sorted_pairs, act, K_blocks, ff, k_used, situ_beta, situ_linear_beta);
 
             launch_quantize_q8_1(act, aq8, k_used * ff, T, stream);
 
+            inkling2_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(
+                exp_offsets, tiles, n_tiles_ptr, n_expert, BT_DN);
             constexpr int wpb_dn = 8;
             constexpr int rows_dn = wpb_dn * 8 * R_DN;
             inkling2_moe_down_grouped_iq4_nl_soa_dp4a_kernel<BT_DN, R_DN>
-                <<<dim3((K + rows_dn - 1) / rows_dn, n_expert), dim3(32, wpb_dn), dn_smem, stream>>>(
-                    dn_q, dn_s, aq8, d_top_w, exp_offsets, sorted_pairs, down_slots, ff_blks, K, k_used);
+                <<<dim3((K + rows_dn - 1) / rows_dn, max_tiles_dn), dim3(32, wpb_dn), dn_smem, stream>>>(
+                    dn_q, dn_s, aq8, d_top_w, tiles, n_tiles_ptr, sorted_pairs, down_slots, ff_blks, K, k_used);
 
-            inkling2_reduce_slots_kernel<<<dim3((((K & 3) == 0 ? (K >> 2) : K) + 255) / 256, T), 256, 0, stream>>>(down_slots, d_out, K, k_used);
+            inkling2_reduce_slots_kernel<<<dim3((((K & 3) == 0 ? (K >> 2) : K) + 255) / 256, T), 256, 0, stream>>>(
+                down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
             return;
         }
 
@@ -4771,15 +5213,28 @@ void launch_inkling2_moe_ffn(
         const size_t dec_gu_smem = static_cast<size_t>(K_blocks) * sizeof(BlockQ8_1_Act);
         inkling2_moe_gate_up_situ_iq4_nl_soa_dp4a_kernel
             <<<dim3((ff + wpb_gu * 4 - 1) / (wpb_gu * 4), k_used, T), dim3(32, wpb_gu), dec_gu_smem, stream>>>(
-                gu_q, gu_s, xq8, d_top_ids, act, K_blocks, ff, k_used, situ_beta, situ_linear_beta);
+                gu_q, gu_s, xq8, d_top_ids, act, K_blocks, ff, k_used, situ_beta, situ_linear_beta, eid_lo, eid_hi);
 
         launch_quantize_q8_1(act, aq8, k_used * ff, T, stream);
+
+        if (sl_b <= rem_b) {
+            auto * down_slots = reinterpret_cast<float *>(rest);
+            constexpr int wpb_dn = 4;
+            const size_t dec_dn_smem = static_cast<size_t>(ff_blks) * sizeof(BlockQ8_1_Act);
+            inkling2_moe_down_iq4_nl_soa_dp4a_split_kernel
+                <<<dim3((K + wpb_dn * 8 - 1) / (wpb_dn * 8), k_used, T), dim3(32, wpb_dn), dec_dn_smem, stream>>>(
+                    dn_q, dn_s, aq8, d_top_ids, d_top_w, down_slots, ff_blks, K, k_used, eid_lo, eid_hi);
+            const int red_n = ((K & 3) == 0) ? (K >> 2) : K;
+            inkling2_reduce_slots_kernel<<<dim3((red_n + 63) / 64, T), 64, 0, stream>>>(
+                down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
+            return;
+        }
 
         constexpr int wpb_dn = 2;
         const size_t dec_dn_smem = static_cast<size_t>(k_used) * ff_blks * sizeof(BlockQ8_1_Act);
         inkling2_moe_down_iq4_nl_soa_dp4a_kernel
             <<<dim3((K + wpb_dn * 8 - 1) / (wpb_dn * 8), T), dim3(32, wpb_dn), dec_dn_smem, stream>>>(
-                dn_q, dn_s, aq8, d_top_ids, d_top_w, d_out, ff_blks, K, k_used);
+                dn_q, dn_s, aq8, d_top_ids, d_top_w, d_out, ff_blks, K, k_used, eid_lo, eid_hi);
         return;
     }
 
@@ -4793,7 +5248,7 @@ void launch_inkling2_moe_ffn(
 
     const int K        = static_cast<int>(gate_up_exps.ne[0]);
     const int ff       = static_cast<int>(gate_up_exps.ne[1]) / 2;
-    const int n_expert = static_cast<int>(gate_up_exps.ne[2]);
+    const int n_expert = n_local_expert;
     const int K_blocks = K >> 5;
     const int ff_blks  = ff >> 5;
 
@@ -4803,8 +5258,8 @@ void launch_inkling2_moe_ffn(
     const auto * dn_q = static_cast<const int4 *>(down_exps.ptr);
     const auto * dn_s = static_cast<const uint16_t *>(down_exps.scales_ptr);
 
-    // Native sm_60 (no dp4a, 2x-rate half2): K-tiled BT=16, KT=12, LPR=4 0x6400-PRMT half2 grouped MoE!
-    if (T >= 16 && n_expert <= 512 && k_used <= 16 && device_sm_version(gate_up_exps.device) == 60) {
+    // Native sm_60 (no dp4a, 2x-rate half2): BOTH Prefill (BT=16 KT=12) AND Decode (fused inline quant + split-slot)!
+    if (device_sm_version(gate_up_exps.device) == 60) {
         auto * base = static_cast<uint8_t *>(d_scratch);
         size_t off = 0;
         auto * x_h2 = reinterpret_cast<__half2 *>(base + off); off += align256(static_cast<size_t>(T) * K_blocks * 16 * sizeof(__half2));
@@ -4813,6 +5268,11 @@ void launch_inkling2_moe_ffn(
         auto * a_h2 = reinterpret_cast<__half2 *>(base + off); off += align256(static_cast<size_t>(T) * k_used * ff_blks * 16 * sizeof(__half2));
         auto * a_d  = reinterpret_cast<float   *>(base + off); off += align256(static_cast<size_t>(T) * k_used * ff_blks * sizeof(float));
         const size_t rem_b = (off < scratch_bytes) ? (scratch_bytes - off) : 0;
+
+        constexpr int q_wpb = 8;
+        const int x_blks = T * K_blocks;
+        inkling2_quantize_f16_contig_kernel<<<(x_blks + q_wpb - 1) / q_wpb, dim3(32, q_wpb), 0, stream>>>(
+            d_x, x_h2, x_d, x_blks);
 
         constexpr int BT = 16, KT = 12;
         const size_t smem_b = static_cast<size_t>(KT) * BT * (16 * sizeof(__half2) + sizeof(float));
@@ -4823,7 +5283,8 @@ void launch_inkling2_moe_ffn(
         const size_t nt_b   = 256;
         const size_t sl_b   = align256(static_cast<size_t>(T) * k_used * K * sizeof(float));
 
-        if (smem_b <= 45056 && (off_b + sp_b + tl_b + nt_b + sl_b <= rem_b)) {
+        if (T >= 16 && n_expert <= 512 && k_used <= 16 &&
+            smem_b <= 45056 && (off_b + sp_b + tl_b + nt_b + sl_b <= rem_b)) {
             auto * rbase        = base + off;
             auto * exp_offsets  = reinterpret_cast<int32_t *>(rbase);
             auto * sorted_pairs = reinterpret_cast<int32_t *>(rbase + off_b);
@@ -4831,12 +5292,8 @@ void launch_inkling2_moe_ffn(
             auto * n_tiles_ptr  = reinterpret_cast<int32_t *>(rbase + off_b + sp_b + tl_b);
             auto * down_slots   = reinterpret_cast<float   *>(rbase + off_b + sp_b + tl_b + nt_b);
 
-            constexpr int q_wpb = 8;
-            const int x_blks = T * K_blocks;
-            inkling2_quantize_f16_contig_kernel<<<(x_blks + q_wpb - 1) / q_wpb, dim3(32, q_wpb), 0, stream>>>(
-                d_x, x_h2, x_d, x_blks);
             inkling2_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), stream>>>(
-                d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used);
+                d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used, eid_lo, eid_hi);
             inkling2_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(
                 exp_offsets, tiles, n_tiles_ptr, n_expert, BT);
 
@@ -4855,7 +5312,28 @@ void launch_inkling2_moe_ffn(
                     ff_blks, K, k_used);
 
             const int red_n = ((K & 3) == 0) ? (K >> 2) : K;
-            inkling2_reduce_slots_kernel<<<dim3((red_n + 255) / 256, T), 256, 0, stream>>>(down_slots, d_out, K, k_used);
+            inkling2_reduce_slots_kernel<<<dim3((red_n + 255) / 256, T), 256, 0, stream>>>(
+                down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
+            return;
+        }
+
+        if (T < 16 && (ff & 31) == 0 && sl_b <= rem_b) {
+            constexpr int wpb_gu = 8;
+            const size_t dec_gu_smem = static_cast<size_t>(K_blocks) * (16 * sizeof(__half2) + sizeof(float));
+            inkling2_moe_gate_up_situ_q8_0_soa_f16_dec_kernel
+                <<<dim3((ff + 31) / 32, k_used, T), dim3(32, wpb_gu), dec_gu_smem, stream>>>(
+                    gu_q, gu_s, x_h2, x_d, d_top_ids, a_h2, a_d, K_blocks, ff, k_used, situ_beta, situ_linear_beta, eid_lo, eid_hi);
+
+            auto * down_slots = reinterpret_cast<float *>(base + off);
+            constexpr int wpb_dn = 4;
+            const size_t dec_dn_smem = static_cast<size_t>(ff_blks) * (16 * sizeof(__half2) + sizeof(float));
+            inkling2_moe_down_q8_0_soa_f16_split_dec_kernel
+                <<<dim3((K + wpb_dn * 8 - 1) / (wpb_dn * 8), k_used, T), dim3(32, wpb_dn), dec_dn_smem, stream>>>(
+                    dn_q, dn_s, a_h2, a_d, d_top_ids, d_top_w, down_slots, ff_blks, K, k_used, eid_lo, eid_hi);
+
+            const int red_n = ((K & 3) == 0) ? (K >> 2) : K;
+            inkling2_reduce_slots_kernel<<<dim3((red_n + 63) / 64, T), 64, 0, stream>>>(
+                down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
             return;
         }
     }
@@ -4890,7 +5368,7 @@ void launch_inkling2_moe_ffn(
         auto * down_slots   = reinterpret_cast<float   *>(rbase + off_b + sp_b + tl_b + nt_b);
 
         inkling2_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), stream>>>(
-            d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used);
+            d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used, eid_lo, eid_hi);
         inkling2_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(
             exp_offsets, tiles, n_tiles_ptr, n_expert, BT);
 
@@ -4904,20 +5382,34 @@ void launch_inkling2_moe_ffn(
             <<<dim3((K + 31) / 32, max_tiles), 128, smem_kt, stream>>>(
                 dn_q, dn_s, aq8, d_top_w, tiles, n_tiles_ptr, sorted_pairs, down_slots, ff_blks, K, k_used);
 
-        inkling2_reduce_slots_kernel<<<dim3((((K & 3) == 0 ? (K >> 2) : K) + 255) / 256, T), 256, 0, stream>>>(down_slots, d_out, K, k_used);
+        inkling2_reduce_slots_kernel<<<dim3((((K & 3) == 0 ? (K >> 2) : K) + 255) / 256, T), 256, 0, stream>>>(
+            down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
         return;
     }
 
     // Decode (T < 16): ultra-low-latency LDG.128 + dp4a!
     const size_t dec_gu_smem = static_cast<size_t>(K_blocks) * sizeof(BlockQ8_1_Act);
     inkling2_moe_gate_up_situ_decode_kernel<<<dim3((ff + wpb - 1) / wpb, k_used, T), dim3(32, wpb), dec_gu_smem, stream>>>(
-        gu_q, gu_s, xq8, d_top_ids, act, K_blocks, ff, k_used, situ_beta, situ_linear_beta);
+        gu_q, gu_s, xq8, d_top_ids, act, K_blocks, ff, k_used, situ_beta, situ_linear_beta, eid_lo, eid_hi);
 
     launch_quantize_q8_1(act, aq8, k_used * ff, T, stream);
 
+    if (sl_b <= rem_b) {
+        auto * down_slots = reinterpret_cast<float *>(rest);
+        constexpr int wpb_dn = 4;
+        const size_t dec_dn_smem = static_cast<size_t>(ff_blks) * sizeof(BlockQ8_1_Act);
+        inkling2_moe_down_q8_0_dp4a_split_kernel
+            <<<dim3((K + wpb_dn * 8 - 1) / (wpb_dn * 8), k_used, T), dim3(32, wpb_dn), dec_dn_smem, stream>>>(
+                dn_q, dn_s, aq8, d_top_ids, d_top_w, down_slots, ff_blks, K, k_used, eid_lo, eid_hi);
+        const int red_n = ((K & 3) == 0) ? (K >> 2) : K;
+        inkling2_reduce_slots_kernel<<<dim3((red_n + 63) / 64, T), 64, 0, stream>>>(
+            down_slots, red_ids, d_out, K, k_used, eid_lo, eid_hi);
+        return;
+    }
+
     const size_t dec_dn_smem = static_cast<size_t>(ff_blks) * sizeof(BlockQ8_1_Act);
     inkling2_moe_down_decode_kernel<<<dim3((K + wpb - 1) / wpb, T), dim3(32, wpb), dec_dn_smem, stream>>>(
-        dn_q, dn_s, aq8, d_top_ids, d_top_w, d_out, ff_blks, K, k_used);
+        dn_q, dn_s, aq8, d_top_ids, d_top_w, d_out, ff_blks, K, k_used, eid_lo, eid_hi);
 }
 
 void launch_inkling2_logit_softcap(float * d_logits, int64_t n, float cap, cudaStream_t stream) {

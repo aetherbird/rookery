@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // for LayerHook
+#include "core/model_interface.h"
+#include "models/raon1_config.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -14,56 +15,27 @@
 
 namespace rookery {
 
-struct Raon1MiniConfig {
-    int   n_layers             = 25;
-    int   n_dense_lead         = 1;
-    int   n_embd               = 2560;
-    int   n_ff_dense           = 12032;
-    int   n_vocab              = 259840;
-    int   n_head               = 40;
-    int   rda_head_dim         = 128;
-    int   rda_decay_rank       = 128;
-    int   rda_conv_kernel      = 4;
-    float rda_gate_lower_bound = -5.0f;
-    int   q_lora_rank          = 576;
-    int   kv_lora_rank         = 512;
-    int   qk_pe_dim            = 64;    // NoPE shared PE channels (no rotation!)
-    int   qk_head_dim_mla      = 192;   // 128 nope + 64 pe
-    int   v_head_dim_mla       = 128;
-    int   n_expert             = 128;
-    int   n_expert_used        = 6;
-    int   n_ff_exp             = 1088;
-    int   n_ff_shexp           = 1088;
-    bool  expert_weights_norm  = true;
-    float expert_weights_scale = 1.0f;
-    float situ_beta            = 4.0f;
-    float situ_linear_beta     = 25.0f;
-    int   hc_mult              = 4;
-    float hc_eps               = 1e-5f;
-    float hc_post_factor       = 2.0f;
-    float rms_eps              = 1e-5f;
-    float mla_latent_rms_eps   = 1e-6f;
-    int   max_ctx              = 262144;
-    bool  kv_q8_0              = true;
-
-    std::vector<int> head_count_kv; // 0 = RDA, >0 = NoPE Gated MLA
-    std::string default_reasoning_effort = "high";
-    std::unordered_map<std::string, float> reasoning_effort_alpha;
-};
+using Raon1MiniConfig = Raon1Config;
 
 struct Raon1MiniLayerWeights {
-    int  device = 0;
-    bool is_rda = false;
+    int  device            = 0;
+    bool is_rda            = false;
+    int  n_head            = 40;
+    bool uses_hc_chart     = false;
+    bool uses_packed_rda   = false;
+    bool uses_fused_ffn_up = false;
 
     DeviceTensor attn_norm, ffn_norm;
 
     // 4-stream RaonMHC weights (attention site and FFN site)
-    DeviceTensor hc_attn_fn, hc_attn_scale, hc_attn_base;
-    DeviceTensor hc_ffn_fn,  hc_ffn_scale,  hc_ffn_base;
+    DeviceTensor hc_attn_fn, hc_attn_scale, hc_attn_base, hc_attn_chart;
+    DeviceTensor hc_ffn_fn,  hc_ffn_scale,  hc_ffn_base,  hc_ffn_chart;
 
-    // RDA linear-attention tensors (when is_rda == true)
+    // RDA linear-attention tensors (separate raon1_mini OR packed raon1nano)
     DeviceTensor wq, wk, wv, wo;
+    DeviceTensor wqkv;       // packed [n_embd, 4*d_inner] = [q | k | v | g2]
     DeviceTensor ssm_conv_q, ssm_conv_k, ssm_conv_v;
+    DeviceTensor ssm_conv1d; // packed [4, 3*d_inner] = [conv_q | conv_k | conv_v]
     DeviceTensor ssm_f_a, ssm_f_b, ssm_dt_bias, ssm_a;
     DeviceTensor ssm_beta, ssm_rda, ssm_g, ssm_norm;
 
@@ -74,12 +46,15 @@ struct Raon1MiniLayerWeights {
     DeviceTensor attn_gate;    // [n_embd, n_head * v_head_dim] per-element sigmoid gate
 
     // Dense FFN (il < n_dense_lead)
-    DeviceTensor ffn_gate, ffn_up, ffn_down;
+    DeviceTensor ffn_gate, ffn_up, ffn_up_fused, ffn_down;
 
     // MoE FFN (il >= n_dense_lead)
     DeviceTensor ffn_gate_inp, ffn_exp_probs_b;
     DeviceTensor ffn_gate_exps, ffn_up_exps, ffn_down_exps;
     DeviceTensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+
+    // Per-Layer Input (PLE) gating block (raon1nano)
+    DeviceTensor per_layer_inp_gate, per_layer_proj, per_layer_post_norm;
 
     // Optional reasoning-effort steering vector [n_embd] F32 (layers 12,14,16,18,20)
     DeviceTensor ffn_effort_steer;
@@ -98,6 +73,14 @@ public:
               const std::vector<float> & split_weights,
               int max_ctx = 262144,
               bool kv_q8_0 = true);
+
+    void load(const std::string & gguf_path,
+              const std::vector<int> & gpu_ids,
+              const std::vector<float> & split_weights,
+              int max_ctx,
+              KvCacheType kv_type) {
+        load(gguf_path, gpu_ids, split_weights, max_ctx, kv_type != KvCacheType::F16);
+    }
 
     void reset_state();
 
@@ -154,7 +137,9 @@ private:
         float *   d_x_norm    = nullptr; // [T, n_embd]
         float *   d_sub_out   = nullptr; // [T, n_embd]
 
-        // RDA scratch (d_inner = 5120)
+        // RDA scratch (sized for max_rda_head_)
+        float *   d_rda_qkvg  = nullptr; // [T, 4 * d_inner] (packed RDA)
+        float *   d_rda_fab   = nullptr; // [T, decay_rank + 2 * n_head] (packed RDA)
         float *   d_rda_q     = nullptr;
         float *   d_rda_k     = nullptr;
         float *   d_rda_v     = nullptr;
@@ -183,9 +168,18 @@ private:
         // FFN / MoE scratch
         float *   d_ffn_g     = nullptr; // [T, n_ff_dense]
         float *   d_ffn_u     = nullptr; // [T, n_ff_dense]
+        float *   d_ffn_gu    = nullptr; // [T, 2 * n_ff_dense] (fused ffn_up)
         float *   d_router    = nullptr; // [T, n_expert]
         int32_t * d_top_ids   = nullptr; // [T, n_expert_used]
         float *   d_top_w     = nullptr; // [T, n_expert_used]
+
+        // Per-Layer Embedding (PLE) scratch (raon1nano)
+        float *   d_emb_raw   = nullptr; // [T, n_embd] (GPU 0)
+        float *   d_ple_raw   = nullptr; // [T, n_layers * ple_dim] (GPU 0)
+        float *   d_ple_proj  = nullptr; // [T, n_layers * ple_dim] (GPU 0)
+        float *   d_ple_buf   = nullptr; // [T, n_layers * ple_dim] (all GPUs)
+        float *   d_ple_sum   = nullptr; // [T, n_embd]
+        float *   d_ple_gate  = nullptr; // [T, ple_dim]
 
         // IO buffers
         int32_t * d_tokens    = nullptr; // [T]
@@ -207,8 +201,14 @@ private:
     DeviceTensor                       tok_embd_;
     DeviceTensor                       output_norm_;
     DeviceTensor                       output_;
+    DeviceTensor                       per_layer_tok_embd_;
+    DeviceTensor                       per_layer_model_proj_;
+    DeviceTensor                       per_layer_proj_norm_;
     std::vector<Raon1MiniLayerWeights> layers_;
     std::vector<DevRuntime>            runtimes_;
+
+    int max_rda_head_ = 1;
+    int max_mla_head_ = 1;
 
     // RDA recurrent states per layer (only allocated where is_rda == true)
     std::vector<float *> rda_conv_q_;

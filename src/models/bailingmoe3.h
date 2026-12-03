@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // for LayerHook, MtpStats
+#include "core/model_interface.h"
+#include "models/bailingmoe3_config.h"
 #include "sampler/sampler.h"
 
 #include <cublas_v2.h>
@@ -13,40 +14,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct BailingMoe3Config {
-    int   n_blocks             = 24;
-    int   n_layers             = 24;
-    int   n_dense_lead         = 1;
-    int   n_nextn              = 0;
-    int   n_embd               = 1536;
-    int   n_ff_dense           = 4608;
-    int   n_vocab              = 157184;
-    int   n_head               = 16;
-    int   kda_head_dim         = 128;
-    float kda_gate_lower_bound = -5.0f;
-    int   q_lora_rank          = 0;     // 0 => direct attn_q (Ling-3.0-Flash / Ling-3.2-Air); >0 => LoRA (Ling-3.0-tiny)
-    int   kv_lora_rank         = 512;
-    int   rope_dim             = 64;
-    int   qk_head_dim_mla      = 192;   // qk_nope (128) + rope_dim (64)
-    int   v_head_dim_mla       = 128;
-    float rope_freq_base       = 6000000.0f;
-    int   n_expert             = 128;
-    int   n_expert_used        = 8;
-    int   n_expert_groups      = 0;     // >1 => DeepSeek-V3/BailingMoE3 grouped top-k routing (e.g. 8 groups on Ling-3.2-Air)
-    int   n_group_used         = 0;     // e.g. 4 groups on Ling-3.2-Air
-    int   n_ff_exp             = 512;
-    int   n_ff_shexp           = 512;
-    bool  expert_weights_norm  = true;
-    float expert_weights_scale = 2.5f;
-    float rms_eps              = 1e-6f;
-    int   max_ctx              = 131072;
-    bool  kv_q8_0              = true;
-
-    std::vector<int>   head_count_kv;       // [n_blocks]: 0 = KDA, >0 = Gated MLA
-    std::vector<float> swiglu_clamp_exp;    // [n_blocks]
-    std::vector<float> swiglu_clamp_shexp;  // [n_blocks]
-};
 
 struct BailingMoe3LayerWeights {
     int  device = 0;
@@ -99,8 +66,17 @@ public:
               const std::vector<int> & gpu_ids,
               const std::vector<float> & split_weights,
               int max_ctx = 131072,
-              bool kv_q8_0 = true,
+              KvCacheType kv_type = KvCacheType::Q8_0,
               bool load_mtp = true);
+
+    void load(const std::string & gguf_path,
+              const std::vector<int> & gpu_ids,
+              const std::vector<float> & split_weights,
+              int max_ctx,
+              bool kv_q8_0,
+              bool load_mtp = true) {
+        load(gguf_path, gpu_ids, split_weights, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16, load_mtp);
+    }
 
     void reset_state();
 

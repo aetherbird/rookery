@@ -1540,32 +1540,32 @@ __global__ void mw_group_moe_tokens_kernel(
     const int32_t * __restrict__ top_ids,
     int32_t *       __restrict__ exp_offsets,
     int32_t *       __restrict__ sorted_pairs,
-    int total_pairs, int n_expert, int k_used) {
+    int total_pairs, int n_local_expert, int k_used, int eid_lo, int eid_hi) {
 
     extern __shared__ int32_t s_cnt[];
     const int tid = threadIdx.x;
-    for (int e = tid; e < n_expert; e += blockDim.x) s_cnt[e] = 0;
+    for (int e = tid; e < n_local_expert; e += blockDim.x) s_cnt[e] = 0;
     __syncthreads();
     for (int i = tid; i < total_pairs; i += blockDim.x) {
         int eid = top_ids[i];
-        if (eid >= 0 && eid < n_expert) atomicAdd(&s_cnt[eid], 1);
+        if (eid >= eid_lo && eid < eid_hi) atomicAdd(&s_cnt[eid - eid_lo], 1);
     }
     __syncthreads();
     if (tid == 0) {
         int sum = 0;
-        for (int e = 0; e < n_expert; ++e) {
+        for (int e = 0; e < n_local_expert; ++e) {
             int c = s_cnt[e];
             exp_offsets[e] = sum;
             s_cnt[e] = sum;
             sum += c;
         }
-        exp_offsets[n_expert] = sum;
+        exp_offsets[n_local_expert] = sum;
     }
     __syncthreads();
     for (int i = tid; i < total_pairs; i += blockDim.x) {
         int eid = top_ids[i];
-        if (eid >= 0 && eid < n_expert) {
-            int dst = atomicAdd(&s_cnt[eid], 1);
+        if (eid >= eid_lo && eid < eid_hi) {
+            int dst = atomicAdd(&s_cnt[eid - eid_lo], 1);
             sorted_pairs[dst] = ((i / k_used) << 4) | (i % k_used);
         }
     }
@@ -1590,9 +1590,10 @@ __global__ void mw_build_tile_worklist_kernel(
 }
 
 __global__ void mw_reduce_slots_add_kernel(
-    const float * __restrict__ slots,
-    float *       __restrict__ out,
-    int K, int n_slots, bool add_to_existing) {
+    const float *   __restrict__ slots,
+    const int32_t * __restrict__ top_ids,
+    float *         __restrict__ out,
+    int K, int n_slots, int k_used, int eid_lo, int eid_hi, bool add_to_existing) {
     const int K4 = K >> 2;
     const int i  = blockIdx.x * blockDim.x + threadIdx.x;
     const int t  = blockIdx.y;
@@ -1601,9 +1602,21 @@ __global__ void mw_reduce_slots_add_kernel(
     float4 sum = add_to_existing
         ? reinterpret_cast<const float4 *>(out + static_cast<size_t>(t) * K)[i]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int s = 0; s < n_slots; ++s) {
-        const float4 v = base[static_cast<size_t>(s) * K4];
-        sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+    if (top_ids != nullptr) {
+        const int32_t * tids = top_ids + static_cast<size_t>(t) * k_used;
+        for (int s = 0; s < n_slots; ++s) {
+            if (s < k_used) {
+                const int eid = tids[s];
+                if (eid < eid_lo || eid >= eid_hi) continue;
+            }
+            const float4 v = base[static_cast<size_t>(s) * K4];
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        }
+    } else {
+        for (int s = 0; s < n_slots; ++s) {
+            const float4 v = base[static_cast<size_t>(s) * K4];
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        }
     }
     reinterpret_cast<float4 *>(out + static_cast<size_t>(t) * K)[i] = sum;
 }
@@ -1624,7 +1637,8 @@ __global__ __launch_bounds__(256) void mw_moe_gate_up_q3_k_soa_h2_dec_kernel(
     const int32_t *     __restrict__ top_ids,
     ActF16Block *       __restrict__ act_r_f16,
     ActF16Block *       __restrict__ act_s_f16,
-    int K, int ff, int ff_sh, int k_used, float clamp_limit) {
+    int K, int ff, int ff_sh, int k_used, float clamp_limit,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ uint8_t smem_raw[];
     auto * s_x = reinterpret_cast<ActF16Block *>(smem_raw);
@@ -1637,6 +1651,13 @@ __global__ __launch_bounds__(256) void mw_moe_gate_up_q3_k_soa_h2_dec_kernel(
     const bool is_sh    = (flat_tile >= total_routed_tiles);
     const int slot      = is_sh ? k_used : (flat_tile / routed_tiles_per_slot);
     const int tile_x    = is_sh ? (flat_tile - total_routed_tiles) : (flat_tile % routed_tiles_per_slot);
+
+    int local_eid = 0;
+    if (!is_sh) {
+        const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+        if (eid < eid_lo || eid >= eid_hi) return;
+        local_eid = eid - eid_lo;
+    }
 
     const int K_blocks = K >> 5;
     const int nb       = K >> 8;
@@ -1665,8 +1686,7 @@ __global__ __launch_bounds__(256) void mw_moe_gate_up_q3_k_soa_h2_dec_kernel(
     const uint32_t * gs, * us;
     const uint16_t * gd, * ud;
     if (!is_sh) {
-        const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
-        rblk = (static_cast<size_t>(eid) * ff + row) * nb;
+        rblk = (static_cast<size_t>(local_eid) * ff + row) * nb;
         gq = g_qs + rblk * 4; gh = g_hm + rblk * 2; gs = g_sc + rblk * 3; gd = g_d + rblk;
         uq = u_qs + rblk * 4; uh = u_hm + rblk * 2; us = u_sc + rblk * 3; ud = u_d + rblk;
     } else {
@@ -1783,13 +1803,17 @@ __global__ void mw_moe_down_q4_k_h2_split_dec_kernel(
     const int32_t *     __restrict__ top_ids,
     const float *       __restrict__ top_w,
     float *             __restrict__ down_slots,
-    int K, int ff, int ff_sh, int k_used) {
+    int K, int ff, int ff_sh, int k_used, int eid_lo, int eid_hi) {
 
     extern __shared__ uint8_t smem_raw[];
     auto * s_a = reinterpret_cast<ActF16Block *>(smem_raw);
     const int slot   = blockIdx.y;
     const int t      = blockIdx.z;
     const bool is_sh = (slot == k_used);
+    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
+    const int raw_eid = is_sh ? 0 : top_ids[slot_idx];
+    if (!is_sh && (raw_eid < eid_lo || raw_eid >= eid_hi)) return;
+    const int eid = is_sh ? 0 : (raw_eid - eid_lo);
     const int cur_ff = is_sh ? ff_sh : ff;
     const int cur_fb = cur_ff >> 5;
     const int nb     = cur_ff >> 8;
@@ -1814,10 +1838,8 @@ __global__ void mw_moe_down_q4_k_h2_split_dec_kernel(
     const int is     = sub & 1;
     const __half2 neg1024 = __floats2half2_rn(-1024.0f, -1024.0f);
 
-    const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
-    const int eid   = is_sh ? 0 : top_ids[slot_idx];
     const float ew  = is_sh ? 1.0f : top_w[slot_idx];
-    const int n_slots = k_used + 1;
+    const int n_slots = gridDim.y;
     const int row_base = (blockIdx.x * blockDim.y + threadIdx.y) * 4 + sub_r * 2;
 
     #pragma unroll
@@ -1902,13 +1924,20 @@ __global__ void mw_moe_gate_up_q3_k_soa_dp4a_dec_kernel(
     const int32_t *       __restrict__ top_ids,
     float *               __restrict__ act_r,
     float *               __restrict__ act_s,
-    int K, int ff, int ff_sh, int k_used, float clamp_limit) {
+    int K, int ff, int ff_sh, int k_used, float clamp_limit,
+    int eid_lo, int eid_hi) {
 
     extern __shared__ uint8_t smem_raw[];
     auto * s_x = reinterpret_cast<BlockQ8_1_Act *>(smem_raw);
     const int slot     = blockIdx.y;
     const int t        = blockIdx.z;
     const bool is_sh   = (slot == k_used);
+    int local_eid = 0;
+    if (!is_sh) {
+        const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+        if (eid < eid_lo || eid >= eid_hi) return;
+        local_eid = eid - eid_lo;
+    }
     const int lim_rows = is_sh ? ff_sh : ff;
     const int K_blocks = K >> 5;
     const int nb       = K >> 8;
@@ -1925,8 +1954,7 @@ __global__ void mw_moe_gate_up_q3_k_soa_dp4a_dec_kernel(
 
     float ag, au;
     if (!is_sh) {
-        const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
-        const size_t rblk = (static_cast<size_t>(eid) * ff + row) * nb;
+        const size_t rblk = (static_cast<size_t>(local_eid) * ff + row) * nb;
         ag = dot_q3_k_soa_row_dp4a(g_qs + rblk * 4, g_hm + rblk * 2, g_sc + rblk * 3, g_d + rblk, s_x, nb, threadIdx.x);
         au = dot_q3_k_soa_row_dp4a(u_qs + rblk * 4, u_hm + rblk * 2, u_sc + rblk * 3, u_d + rblk, s_x, nb, threadIdx.x);
     } else {
@@ -1954,13 +1982,19 @@ __global__ void mw_moe_down_q4_k_dp4a_split_dec_kernel(
     const int32_t *       __restrict__ top_ids,
     const float *         __restrict__ top_w,
     float *               __restrict__ down_slots,
-    int K, int ff, int ff_sh, int k_used) {
+    int K, int ff, int ff_sh, int k_used, int eid_lo, int eid_hi) {
 
     extern __shared__ uint8_t smem_raw[];
     auto * s_a = reinterpret_cast<BlockQ8_1_Act *>(smem_raw);
     const int slot   = blockIdx.y;
     const int t      = blockIdx.z;
     const bool is_sh = (slot == k_used);
+    int local_eid = 0;
+    if (!is_sh) {
+        const int eid = top_ids[static_cast<size_t>(t) * k_used + slot];
+        if (eid < eid_lo || eid >= eid_hi) return;
+        local_eid = eid - eid_lo;
+    }
     const int cur_ff = is_sh ? ff_sh : ff;
     const int cur_fb = cur_ff >> 5;
     const int nb     = cur_ff >> 8;
@@ -1991,9 +2025,8 @@ __global__ void mw_moe_down_q4_k_dp4a_split_dec_kernel(
     float ew = 1.0f;
     if (!is_sh) {
         const size_t slot_idx = static_cast<size_t>(t) * k_used + slot;
-        const int eid = top_ids[slot_idx];
         ew    = top_w[slot_idx];
-        w_row = dn_exps + (static_cast<size_t>(eid) * K + row) * nb;
+        w_row = dn_exps + (static_cast<size_t>(local_eid) * K + row) * nb;
     } else {
         w_row = dn_shexp + static_cast<size_t>(row) * nb;
     }
@@ -2036,7 +2069,7 @@ __global__ void mw_moe_down_q4_k_dp4a_split_dec_kernel(
     acc += __shfl_down_sync(0xffffffffu, acc, 2, 16);
     acc += __shfl_down_sync(0xffffffffu, acc, 1, 16);
     if (sub_l == 0) {
-        const int n_slots = k_used + 1;
+        const int n_slots = gridDim.y;
         down_slots[(static_cast<size_t>(t) * n_slots + slot) * K + row] = ew * acc;
     }
 }
@@ -3161,7 +3194,8 @@ bool try_launch_moe_q3k_q4k_fast(
     const DeviceTensor & gate_shexp, const DeviceTensor & up_shexp, const DeviceTensor & down_shexp,
     const float * d_x, const int32_t * d_top_ids, const float * d_top_w,
     float * d_out, void * d_scratch, size_t scratch_bytes,
-    int T, int k_used, float clamp_exp, float clamp_shexp, cudaStream_t stream) {
+    int T, int k_used, float clamp_exp, float clamp_shexp, cudaStream_t stream,
+    int eid_lo, int eid_hi, bool include_shared) {
 
     if (!(gate_exps.dtype == DType::Q3_K && gate_exps.is_soa &&
           up_exps.dtype   == DType::Q3_K && up_exps.is_soa &&
@@ -3169,10 +3203,12 @@ bool try_launch_moe_q3k_q4k_fast(
         return false;
     }
 
-    const int K        = static_cast<int>(gate_exps.ne[0]);
-    const int ff       = static_cast<int>(gate_exps.ne[1]);
-    const int n_expert = static_cast<int>(gate_exps.ne[2]);
-    const int ff_sh    = gate_shexp.valid() ? static_cast<int>(gate_shexp.ne[1]) : 0;
+    const int K              = static_cast<int>(gate_exps.ne[0]);
+    const int ff             = static_cast<int>(gate_exps.ne[1]);
+    const int n_local_expert = static_cast<int>(gate_exps.ne[2]);
+    const bool is_sliced     = (eid_lo > 0 || eid_hi >= 0 || !include_shared);
+    if (eid_hi < 0) eid_hi = eid_lo + n_local_expert;
+    const int ff_sh    = (include_shared && gate_shexp.valid()) ? static_cast<int>(gate_shexp.ne[1]) : 0;
     const int K_blocks = K >> 5;
     const int ff_blks  = ff >> 5;
     const int sh_blks  = ff_sh >> 5;
@@ -3185,16 +3221,16 @@ bool try_launch_moe_q3k_q4k_fast(
     auto * base = static_cast<uint8_t *>(d_scratch);
 
     // A. PREFILL (T >= 16): Flat-worklist BT=8 KT=1 High-Occupancy K-Tiled Grouped MoE!
-    if (T >= 16 && k_used <= 16 && n_expert > 0 && n_expert <= 512) {
+    if (T >= 16 && k_used <= 16 && n_local_expert > 0 && n_local_expert <= 512) {
         constexpr int BT     = 8;
         constexpr int KT_GU  = 1;
         constexpr int KT_DN  = 1;
-        const int max_tiles  = (T * k_used + BT - 1) / BT + n_expert;
+        const int max_tiles  = (T * k_used + BT - 1) / BT + n_local_expert;
 
         const size_t act_b  = align256(static_cast<size_t>(T) * k_used * ff * sizeof(float));
         const size_t shg_b  = align256(static_cast<size_t>(T) * std::max(1, ff_sh) * sizeof(float));
         const size_t shu_b  = shg_b;
-        const size_t off_b  = align256(static_cast<size_t>(n_expert + 1) * sizeof(int32_t));
+        const size_t off_b  = align256(static_cast<size_t>(n_local_expert + 1) * sizeof(int32_t));
         const size_t sp_b   = align256(static_cast<size_t>(T) * k_used * sizeof(int32_t));
         const size_t tl_b   = align256(static_cast<size_t>(max_tiles) * sizeof(MaxwTileDesc));
         const size_t nt_b   = 256;
@@ -3216,7 +3252,7 @@ bool try_launch_moe_q3k_q4k_fast(
                 const size_t ovl_b  = scratch_bytes - persist_b;
 
                 // Phase 0: Shared expert (overlays sh_g + sh_u + cuBLAS scratch inside ovl)
-                if (ff_sh > 0 && gate_shexp.valid() && up_shexp.valid() && down_shexp.valid()) {
+                if (include_shared && ff_sh > 0 && gate_shexp.valid() && up_shexp.valid() && down_shexp.valid()) {
                     auto * sh_g = reinterpret_cast<float *>(ovl);
                     auto * sh_u = reinterpret_cast<float *>(ovl + shg_b);
                     void * sh_rem = ovl + shg_b + shu_b;
@@ -3235,9 +3271,9 @@ bool try_launch_moe_q3k_q4k_fast(
                 const int xb_tot = T * K_blocks;
                 const int q_wpb  = (xb_tot <= 256) ? 1 : 8;
                 mw_quantize_act_f16_kernel<<<(xb_tot + q_wpb - 1) / q_wpb, dim3(32, q_wpb), 0, stream>>>(d_x, x_f16, xb_tot);
-                mw_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), stream>>>(
-                    d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used);
-                mw_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(exp_offsets, tiles, n_tiles_ptr, n_expert, BT);
+                mw_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_local_expert) * sizeof(int32_t), stream>>>(
+                    d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_local_expert, k_used, eid_lo, eid_hi);
+                mw_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(exp_offsets, tiles, n_tiles_ptr, n_local_expert, BT);
 
                 const size_t gu_smem = static_cast<size_t>(KT_GU * 8) * BT * (16 * sizeof(__half2) + sizeof(float));
                 mw_moe_gate_up_grouped_q3_k_soa_h2_kernel<BT, KT_GU>
@@ -3260,11 +3296,11 @@ bool try_launch_moe_q3k_q4k_fast(
                         a_f16, d_top_w, tiles, n_tiles_ptr, sorted_pairs, down_slots, K, ff, k_used);
 
                 mw_reduce_slots_add_kernel<<<dim3(((K >> 2) + 255) / 256, T), 256, 0, stream>>>(
-                    down_slots, d_out, K, k_used, true);
+                    down_slots, is_sliced ? d_top_ids : nullptr, d_out, K, k_used, k_used, eid_lo, eid_hi, include_shared);
                 return true;
             }
         } else {
-            // sm_61+ (and sm_52 / sm_70+ when Q3_K has no WMMA): flat-worklist BT=8 KT=1 K-tiled dp4a!
+            // sm_61+ (and sm_52 / sm_70+ when Q3_K has no WMMA): flat-worklist BT=8 K-tiled dp4a!
             const size_t xq_b = align256(static_cast<size_t>(T) * K_blocks * sizeof(BlockQ8_1_Act));
             const size_t aq_b = align256(static_cast<size_t>(T) * k_used * ff_blks * sizeof(BlockQ8_1_Act));
             const size_t persist_b = meta_b + aq_b;
@@ -3278,7 +3314,7 @@ bool try_launch_moe_q3k_q4k_fast(
                 uint8_t * ovl       = base + persist_b;
                 const size_t ovl_b  = scratch_bytes - persist_b;
 
-                if (ff_sh > 0 && gate_shexp.valid() && up_shexp.valid() && down_shexp.valid()) {
+                if (include_shared && ff_sh > 0 && gate_shexp.valid() && up_shexp.valid() && down_shexp.valid()) {
                     auto * sh_g = reinterpret_cast<float *>(ovl);
                     auto * sh_u = reinterpret_cast<float *>(ovl + shg_b);
                     void * sh_rem = ovl + shg_b + shu_b;
@@ -3294,9 +3330,9 @@ bool try_launch_moe_q3k_q4k_fast(
                 auto * x_q8 = reinterpret_cast<BlockQ8_1_Act *>(ovl);
                 auto * act  = reinterpret_cast<float *>(ovl + xq_b);
                 launch_quantize_q8_1(d_x, x_q8, K, T, stream);
-                mw_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), stream>>>(
-                    d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_expert, k_used);
-                mw_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(exp_offsets, tiles, n_tiles_ptr, n_expert, BT);
+                mw_group_moe_tokens_kernel<<<1, 256, static_cast<size_t>(n_local_expert) * sizeof(int32_t), stream>>>(
+                    d_top_ids, exp_offsets, sorted_pairs, T * k_used, n_local_expert, k_used, eid_lo, eid_hi);
+                mw_build_tile_worklist_kernel<<<1, 1, 0, stream>>>(exp_offsets, tiles, n_tiles_ptr, n_local_expert, BT);
 
                 const size_t gu_smem = static_cast<size_t>(KT_GU * 8) * BT * (2 * sizeof(int4) + sizeof(float) + 2 * sizeof(int32_t));
                 mw_moe_gate_up_grouped_q3_k_soa_dp4a_kernel<BT, KT_GU>
@@ -3310,30 +3346,38 @@ bool try_launch_moe_q3k_q4k_fast(
                 launch_quantize_q8_1(act, a_q8, k_used * ff, T, stream);
 
                 auto * down_slots = reinterpret_cast<float *>(ovl);
-                const size_t dn_smem = static_cast<size_t>(KT_DN * 8) * BT * (2 * sizeof(int4) + sizeof(float) + 2 * sizeof(int32_t));
-                mw_moe_down_grouped_q4_k_dp4a_kernel<BT, KT_DN>
-                    <<<dim3((K + 15) / 16, max_tiles), 128, dn_smem, stream>>>(
-                        static_cast<const BlockQ4_K_M *>(down_exps.ptr),
-                        a_q8, d_top_w, tiles, n_tiles_ptr, sorted_pairs, down_slots, K, ff, k_used);
+                const int kt_dn_dp = (ff <= 512) ? 2 : 1;
+                const size_t dn_smem = static_cast<size_t>(kt_dn_dp * 8) * BT * (2 * sizeof(int4) + sizeof(float) + 2 * sizeof(int32_t));
+                if (kt_dn_dp == 2) {
+                    mw_moe_down_grouped_q4_k_dp4a_kernel<BT, 2>
+                        <<<dim3((K + 15) / 16, max_tiles), 128, dn_smem, stream>>>(
+                            static_cast<const BlockQ4_K_M *>(down_exps.ptr),
+                            a_q8, d_top_w, tiles, n_tiles_ptr, sorted_pairs, down_slots, K, ff, k_used);
+                } else {
+                    mw_moe_down_grouped_q4_k_dp4a_kernel<BT, 1>
+                        <<<dim3((K + 15) / 16, max_tiles), 128, dn_smem, stream>>>(
+                            static_cast<const BlockQ4_K_M *>(down_exps.ptr),
+                            a_q8, d_top_w, tiles, n_tiles_ptr, sorted_pairs, down_slots, K, ff, k_used);
+                }
 
                 mw_reduce_slots_add_kernel<<<dim3(((K >> 2) + 255) / 256, T), 256, 0, stream>>>(
-                    down_slots, d_out, K, k_used, true);
+                    down_slots, is_sliced ? d_top_ids : nullptr, d_out, K, k_used, k_used, eid_lo, eid_hi, include_shared);
                 return true;
             }
         }
         return false;
     }
 
-    // B. DECODE (T < 16): Fused (k_used + 1) Routed + Shared MoE!
-    if (T < 16 && has_sh_fast && (ff & 31) == 0 && (ff_sh & 31) == 0) {
-        const int n_slots = k_used + 1;
-        const int max_ff  = std::max(ff, ff_sh);
+    // B. DECODE (T < 16): Fused Routed (+ optional Shared) MoE!
+    if (T < 16 && (!include_shared || has_sh_fast) && (ff & 31) == 0 && (ff_sh & 31) == 0) {
+        const int n_slots = include_shared ? (k_used + 1) : k_used;
+        const int max_ff  = include_shared ? std::max(ff, ff_sh) : ff;
 
         if (sm == 60) {
             size_t off = 0;
             auto * x_f16  = reinterpret_cast<ActF16Block *>(base + off); off += align256(static_cast<size_t>(T) * K_blocks * sizeof(ActF16Block));
             auto * ar_f16 = reinterpret_cast<ActF16Block *>(base + off); off += align256(static_cast<size_t>(T) * k_used * ff_blks * sizeof(ActF16Block));
-            auto * as_f16 = reinterpret_cast<ActF16Block *>(base + off); off += align256(static_cast<size_t>(T) * sh_blks * sizeof(ActF16Block));
+            auto * as_f16 = reinterpret_cast<ActF16Block *>(base + off); off += align256(static_cast<size_t>(T) * std::max(1, sh_blks) * sizeof(ActF16Block));
             auto * slots  = reinterpret_cast<float *>      (base + off); off += align256(static_cast<size_t>(T) * n_slots * K * sizeof(float));
             if (off <= scratch_bytes) {
                 const int xb_tot = T * K_blocks;
@@ -3341,38 +3385,42 @@ bool try_launch_moe_q3k_q4k_fast(
                 mw_quantize_act_f16_kernel<<<(xb_tot + q_wpb - 1) / q_wpb, dim3(32, q_wpb), 0, stream>>>(d_x, x_f16, xb_tot);
 
                 const size_t gu_smem = static_cast<size_t>(K_blocks) * sizeof(ActF16Block);
-                const int n_gu_tiles = k_used * (ff >> 5) + (ff_sh >> 5);
+                const int n_gu_tiles = k_used * (ff >> 5) + (include_shared ? (ff_sh >> 5) : 0);
                 mw_moe_gate_up_q3_k_soa_h2_dec_kernel
                     <<<dim3(n_gu_tiles, T), dim3(32, 8), gu_smem, stream>>>(
                         static_cast<const int4 *>(gate_exps.ptr), static_cast<const int4 *>(gate_exps.aux_ptr),
                         static_cast<const uint32_t *>(gate_exps.scales_ptr), static_cast<const uint16_t *>(gate_exps.d_ptr),
                         static_cast<const int4 *>(up_exps.ptr), static_cast<const int4 *>(up_exps.aux_ptr),
                         static_cast<const uint32_t *>(up_exps.scales_ptr), static_cast<const uint16_t *>(up_exps.d_ptr),
-                        static_cast<const int4 *>(gate_shexp.ptr), static_cast<const int4 *>(gate_shexp.aux_ptr),
-                        static_cast<const uint32_t *>(gate_shexp.scales_ptr), static_cast<const uint16_t *>(gate_shexp.d_ptr),
-                        static_cast<const int4 *>(up_shexp.ptr), static_cast<const int4 *>(up_shexp.aux_ptr),
-                        static_cast<const uint32_t *>(up_shexp.scales_ptr), static_cast<const uint16_t *>(up_shexp.d_ptr),
-                        x_f16, d_top_ids, ar_f16, as_f16, K, ff, ff_sh, k_used, clamp_exp);
+                        include_shared ? static_cast<const int4 *>(gate_shexp.ptr) : nullptr,
+                        include_shared ? static_cast<const int4 *>(gate_shexp.aux_ptr) : nullptr,
+                        include_shared ? static_cast<const uint32_t *>(gate_shexp.scales_ptr) : nullptr,
+                        include_shared ? static_cast<const uint16_t *>(gate_shexp.d_ptr) : nullptr,
+                        include_shared ? static_cast<const int4 *>(up_shexp.ptr) : nullptr,
+                        include_shared ? static_cast<const int4 *>(up_shexp.aux_ptr) : nullptr,
+                        include_shared ? static_cast<const uint32_t *>(up_shexp.scales_ptr) : nullptr,
+                        include_shared ? static_cast<const uint16_t *>(up_shexp.d_ptr) : nullptr,
+                        x_f16, d_top_ids, ar_f16, as_f16, K, ff, ff_sh, k_used, clamp_exp, eid_lo, eid_hi);
 
                 constexpr int wpb_dn = 8;
                 const size_t dn_smem = static_cast<size_t>(std::max(ff_blks, sh_blks)) * sizeof(ActF16Block);
                 mw_moe_down_q4_k_h2_split_dec_kernel
                     <<<dim3((K + wpb_dn * 4 - 1) / (wpb_dn * 4), n_slots, T), dim3(32, wpb_dn), dn_smem, stream>>>(
                         static_cast<const BlockQ4_K_M *>(down_exps.ptr),
-                        static_cast<const BlockQ4_K_M *>(down_shexp.ptr),
-                        ar_f16, as_f16, d_top_ids, d_top_w, slots, K, ff, ff_sh, k_used);
+                        include_shared ? static_cast<const BlockQ4_K_M *>(down_shexp.ptr) : nullptr,
+                        ar_f16, as_f16, d_top_ids, d_top_w, slots, K, ff, ff_sh, k_used, eid_lo, eid_hi);
 
                 mw_reduce_slots_add_kernel<<<dim3(((K >> 2) + 63) / 64, T), 64, 0, stream>>>(
-                    slots, d_out, K, n_slots, false);
+                    slots, is_sliced ? d_top_ids : nullptr, d_out, K, n_slots, k_used, eid_lo, eid_hi, false);
                 return true;
             }
         } else {
             size_t off = 0;
             auto * x_q8  = reinterpret_cast<BlockQ8_1_Act *>(base + off); off += align256(static_cast<size_t>(T) * K_blocks * sizeof(BlockQ8_1_Act));
             auto * act_r = reinterpret_cast<float *>        (base + off); off += align256(static_cast<size_t>(T) * k_used * ff * sizeof(float));
-            auto * act_s = reinterpret_cast<float *>        (base + off); off += align256(static_cast<size_t>(T) * ff_sh * sizeof(float));
+            auto * act_s = reinterpret_cast<float *>        (base + off); off += align256(static_cast<size_t>(T) * std::max(1, ff_sh) * sizeof(float));
             auto * aq8   = reinterpret_cast<BlockQ8_1_Act *>(base + off); off += align256(static_cast<size_t>(T) * k_used * ff_blks * sizeof(BlockQ8_1_Act));
-            auto * sq8   = reinterpret_cast<BlockQ8_1_Act *>(base + off); off += align256(static_cast<size_t>(T) * sh_blks * sizeof(BlockQ8_1_Act));
+            auto * sq8   = reinterpret_cast<BlockQ8_1_Act *>(base + off); off += align256(static_cast<size_t>(T) * std::max(1, sh_blks) * sizeof(BlockQ8_1_Act));
             auto * slots = reinterpret_cast<float *>        (base + off); off += align256(static_cast<size_t>(T) * n_slots * K * sizeof(float));
             if (off <= scratch_bytes) {
                 launch_quantize_q8_1(d_x, x_q8, K, T, stream);
@@ -3385,25 +3433,31 @@ bool try_launch_moe_q3k_q4k_fast(
                         static_cast<const uint32_t *>(gate_exps.scales_ptr), static_cast<const uint16_t *>(gate_exps.d_ptr),
                         static_cast<const int4 *>(up_exps.ptr), static_cast<const int4 *>(up_exps.aux_ptr),
                         static_cast<const uint32_t *>(up_exps.scales_ptr), static_cast<const uint16_t *>(up_exps.d_ptr),
-                        static_cast<const int4 *>(gate_shexp.ptr), static_cast<const int4 *>(gate_shexp.aux_ptr),
-                        static_cast<const uint32_t *>(gate_shexp.scales_ptr), static_cast<const uint16_t *>(gate_shexp.d_ptr),
-                        static_cast<const int4 *>(up_shexp.ptr), static_cast<const int4 *>(up_shexp.aux_ptr),
-                        static_cast<const uint32_t *>(up_shexp.scales_ptr), static_cast<const uint16_t *>(up_shexp.d_ptr),
-                        x_q8, d_top_ids, act_r, act_s, K, ff, ff_sh, k_used, clamp_exp);
+                        include_shared ? static_cast<const int4 *>(gate_shexp.ptr) : nullptr,
+                        include_shared ? static_cast<const int4 *>(gate_shexp.aux_ptr) : nullptr,
+                        include_shared ? static_cast<const uint32_t *>(gate_shexp.scales_ptr) : nullptr,
+                        include_shared ? static_cast<const uint16_t *>(gate_shexp.d_ptr) : nullptr,
+                        include_shared ? static_cast<const int4 *>(up_shexp.ptr) : nullptr,
+                        include_shared ? static_cast<const int4 *>(up_shexp.aux_ptr) : nullptr,
+                        include_shared ? static_cast<const uint32_t *>(up_shexp.scales_ptr) : nullptr,
+                        include_shared ? static_cast<const uint16_t *>(up_shexp.d_ptr) : nullptr,
+                        x_q8, d_top_ids, act_r, act_s, K, ff, ff_sh, k_used, clamp_exp, eid_lo, eid_hi);
 
                 launch_quantize_q8_1(act_r, aq8, k_used * ff, T, stream);
-                launch_quantize_q8_1(act_s, sq8, ff_sh, T, stream);
+                if (include_shared && ff_sh > 0) {
+                    launch_quantize_q8_1(act_s, sq8, ff_sh, T, stream);
+                }
 
                 constexpr int wpb_dn = 8;
                 const size_t dn_smem = static_cast<size_t>(std::max(ff_blks, sh_blks)) * sizeof(BlockQ8_1_Act);
                 mw_moe_down_q4_k_dp4a_split_dec_kernel
                     <<<dim3((K + wpb_dn * 2 - 1) / (wpb_dn * 2), n_slots, T), dim3(32, wpb_dn), dn_smem, stream>>>(
                         static_cast<const BlockQ4_K_M *>(down_exps.ptr),
-                        static_cast<const BlockQ4_K_M *>(down_shexp.ptr),
-                        aq8, sq8, d_top_ids, d_top_w, slots, K, ff, ff_sh, k_used);
+                        include_shared ? static_cast<const BlockQ4_K_M *>(down_shexp.ptr) : nullptr,
+                        aq8, sq8, d_top_ids, d_top_w, slots, K, ff, ff_sh, k_used, eid_lo, eid_hi);
 
                 mw_reduce_slots_add_kernel<<<dim3(((K >> 2) + 63) / 64, T), 64, 0, stream>>>(
-                    slots, d_out, K, n_slots, false);
+                    slots, is_sliced ? d_top_ids : nullptr, d_out, K, n_slots, k_used, eid_lo, eid_hi, false);
                 return true;
             }
         }

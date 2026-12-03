@@ -34,6 +34,7 @@ public:
         return (id >= 0 && static_cast<size_t>(id) < token_types_.size()) ? token_types_[id] : 1;
     }
     size_t  vocab_size() const { return id_to_token_.size(); }
+    bool    matches_vocab(const BpeTokenizer & other) const { return id_to_token_ == other.id_to_token_; }
     static std::vector<std::string> pretokenize_gpt4o(const std::string & text);
 
 private:

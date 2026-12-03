@@ -23,7 +23,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
-def chat_complete(base_url: str, model: str, messages: list, max_tokens: int = 1024, timeout: int = 180, disable_thinking: bool = False) -> tuple[str, str, int]:
+_ENGRAM_SCALE = None
+
+
+def chat_complete(base_url: str, model: str, messages: list, max_tokens: int = 0, timeout: int = 600, disable_thinking: bool = False) -> tuple[str, str, int]:
     """Call /v1/chat/completions with greedy decoding (temp=0). Returns (content, reasoning, completion_tokens)."""
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
@@ -31,9 +34,12 @@ def chat_complete(base_url: str, model: str, messages: list, max_tokens: int = 1
         "messages": messages,
         "temperature": 0.0,
         "top_p": 1.0,
-        "max_tokens": max_tokens,
         "stream": False,
     }
+    if _ENGRAM_SCALE is not None:
+        payload["engram_scale"] = float(_ENGRAM_SCALE)
+    if max_tokens and max_tokens > 0:
+        payload["max_tokens"] = max_tokens
     if disable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
         payload["reasoning_effort"] = "none"
@@ -103,7 +109,7 @@ def run_humaneval_test(program: str, test_code: str, entry_point: str, timeout_s
             pass
 
 
-def eval_humaneval(base_url: str, model: str, data_path: str, limit: int, max_tokens: int, no_think: bool) -> dict:
+def eval_humaneval(base_url: str, model: str, data_path: str, limit: int, max_tokens: int, no_think: bool, prev_items: list = None, trunc_thresh: int = 2048) -> dict:
     items = []
     opener = gzip.open if data_path.endswith(".gz") else open
     with opener(data_path, "rt", encoding="utf-8") as f:
@@ -115,6 +121,7 @@ def eval_humaneval(base_url: str, model: str, data_path: str, limit: int, max_to
 
     t0 = time.time()
     passed = 0
+    reran = 0
     results = []
     sys_msg = (
         "You are an expert Python programmer. Complete the given Python function accurately. "
@@ -124,6 +131,13 @@ def eval_humaneval(base_url: str, model: str, data_path: str, limit: int, max_to
         sys_msg += " /no_think"
 
     for i, item in enumerate(items):
+        prev = prev_items[i] if (prev_items and i < len(prev_items) and prev_items[i].get("task_id") == item["task_id"]) else None
+        if prev is not None and int(prev.get("ctok", 0)) < trunc_thresh and not str(prev.get("reason", "")).startswith("api_err:"):
+            if prev.get("passed"):
+                passed += 1
+            results.append(prev)
+            continue
+        reran += 1
         prompt = item["prompt"]
         ep = item["entry_point"]
         user_msg = f"Complete the following Python function:\n\n```python\n{prompt}```"
@@ -144,7 +158,7 @@ def eval_humaneval(base_url: str, model: str, data_path: str, limit: int, max_to
             passed += 1
         results.append({"task_id": item["task_id"], "passed": ok, "reason": reason, "ctok": ctok})
         if (i + 1) % 40 == 0 or (i + 1) == len(items):
-            print(f"  [HumanEval] {i+1}/{len(items)}: {passed}/{i+1} ({100.0*passed/(i+1):.1f}%) elapsed={time.time()-t0:.1f}s", flush=True)
+            print(f"  [HumanEval] {i+1}/{len(items)}: {passed}/{i+1} ({100.0*passed/(i+1):.1f}%) reran={reran} elapsed={time.time()-t0:.1f}s", flush=True)
 
     return {
         "suite": "humaneval",
@@ -152,6 +166,7 @@ def eval_humaneval(base_url: str, model: str, data_path: str, limit: int, max_to
         "total": len(items),
         "acc": round(100.0 * passed / max(1, len(items)), 2),
         "elapsed_s": round(time.time() - t0, 1),
+        "reran": reran,
         "items": results,
     }
 
@@ -173,13 +188,14 @@ def extract_choice_letter(text: str, n_opts: int) -> str:
     return ms[-1].upper() if ms else "?"
 
 
-def eval_mmlu_pro(base_url: str, model: str, data_path: str, limit: int, max_tokens: int, no_think: bool) -> dict:
+def eval_mmlu_pro(base_url: str, model: str, data_path: str, limit: int, max_tokens: int, no_think: bool, prev_items: list = None, trunc_thresh: int = 2048) -> dict:
     items = json.load(open(data_path, "r", encoding="utf-8"))
     if limit > 0:
         items = items[:limit]
 
     t0 = time.time()
     passed = 0
+    reran = 0
     by_cat = {}
     results = []
     sys_msg = (
@@ -197,6 +213,14 @@ def eval_mmlu_pro(base_url: str, model: str, data_path: str, limit: int, max_tok
         cat = item.get("category", "other")
         by_cat.setdefault(cat, [0, 0])
         by_cat[cat][1] += 1
+        prev = prev_items[i] if (prev_items and i < len(prev_items) and prev_items[i].get("qid") == item.get("question_id", i)) else None
+        if prev is not None and int(prev.get("ctok", 0)) < trunc_thresh and not str(prev.get("pred", "")).startswith("ERR:"):
+            if prev.get("passed"):
+                passed += 1
+                by_cat[cat][0] += 1
+            results.append(prev)
+            continue
+        reran += 1
         try:
             content, reasoning, ctok = chat_complete(
                 base_url,
@@ -214,7 +238,7 @@ def eval_mmlu_pro(base_url: str, model: str, data_path: str, limit: int, max_tok
             by_cat[cat][0] += 1
         results.append({"qid": item.get("question_id", i), "cat": cat, "gold": gold, "pred": pred, "passed": ok, "ctok": ctok})
         if (i + 1) % 50 == 0 or (i + 1) == len(items):
-            print(f"  [MMLU-Pro] {i+1}/{len(items)}: {passed}/{i+1} ({100.0*passed/(i+1):.1f}%) elapsed={time.time()-t0:.1f}s", flush=True)
+            print(f"  [MMLU-Pro] {i+1}/{len(items)}: {passed}/{i+1} ({100.0*passed/(i+1):.1f}%) reran={reran} elapsed={time.time()-t0:.1f}s", flush=True)
 
     return {
         "suite": "mmlu_pro",
@@ -222,6 +246,7 @@ def eval_mmlu_pro(base_url: str, model: str, data_path: str, limit: int, max_tok
         "total": len(items),
         "acc": round(100.0 * passed / max(1, len(items)), 2),
         "elapsed_s": round(time.time() - t0, 1),
+        "reran": reran,
         "by_category": {k: f"{v[0]}/{v[1]}" for k, v in sorted(by_cat.items())},
         "items": results,
     }
@@ -249,13 +274,14 @@ def norm_num(s: str) -> str:
         return s.strip()
 
 
-def eval_gsm8k(base_url: str, model: str, data_path: str, limit: int, max_tokens: int, no_think: bool) -> dict:
+def eval_gsm8k(base_url: str, model: str, data_path: str, limit: int, max_tokens: int, no_think: bool, prev_items: list = None, trunc_thresh: int = 2048) -> dict:
     items = json.load(open(data_path, "r", encoding="utf-8"))
     if limit > 0:
         items = items[:limit]
 
     t0 = time.time()
     passed = 0
+    reran = 0
     results = []
     sys_msg = (
         "Solve the math problem step by step and end your response with `#### <number>` "
@@ -266,6 +292,13 @@ def eval_gsm8k(base_url: str, model: str, data_path: str, limit: int, max_tokens
 
     for i, item in enumerate(items):
         gold = norm_num(item["answer"].split("####")[-1].replace(",", "").strip())
+        prev = prev_items[i] if (prev_items and i < len(prev_items) and prev_items[i].get("idx") == i) else None
+        if prev is not None and int(prev.get("ctok", 0)) < trunc_thresh and not str(prev.get("pred", "")).startswith("ERR:"):
+            if prev.get("passed"):
+                passed += 1
+            results.append(prev)
+            continue
+        reran += 1
         try:
             content, reasoning, ctok = chat_complete(
                 base_url,
@@ -282,7 +315,7 @@ def eval_gsm8k(base_url: str, model: str, data_path: str, limit: int, max_tokens
             passed += 1
         results.append({"idx": i, "gold": gold, "pred": pred, "passed": ok, "ctok": ctok})
         if (i + 1) % 50 == 0 or (i + 1) == len(items):
-            print(f"  [GSM8K] {i+1}/{len(items)}: {passed}/{i+1} ({100.0*passed/(i+1):.1f}%) elapsed={time.time()-t0:.1f}s", flush=True)
+            print(f"  [GSM8K] {i+1}/{len(items)}: {passed}/{i+1} ({100.0*passed/(i+1):.1f}%) reran={reran} elapsed={time.time()-t0:.1f}s", flush=True)
 
     return {
         "suite": "gsm8k",
@@ -290,6 +323,7 @@ def eval_gsm8k(base_url: str, model: str, data_path: str, limit: int, max_tokens
         "total": len(items),
         "acc": round(100.0 * passed / max(1, len(items)), 2),
         "elapsed_s": round(time.time() - t0, 1),
+        "reran": reran,
         "items": results,
     }
 
@@ -303,36 +337,46 @@ def main():
     ap.add_argument("--limit-humaneval", type=int, default=164)
     ap.add_argument("--limit-mmlu", type=int, default=300)
     ap.add_argument("--limit-gsm8k", type=int, default=200)
-    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--max-tokens", type=int, default=0, help="0 = omit max_tokens (uncapped up to server -c context window)")
+    ap.add_argument("--finish-truncated", default="", help="Previous result JSON; keep greedy items with ctok < --trunc-threshold and re-run only truncated/errored items uncapped")
+    ap.add_argument("--trunc-threshold", type=int, default=2048)
     ap.add_argument("--no-think", action="store_true")
+    ap.add_argument("--engram-scale", type=float, default=None, help="Optional per-request engram_scale override")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
+    global _ENGRAM_SCALE
+    _ENGRAM_SCALE = args.engram_scale
+
+    prev_suites = {}
+    if args.finish_truncated:
+        prev_suites = json.load(open(args.finish_truncated, "r", encoding="utf-8")).get("suites", {})
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     summary = {"model": args.model, "base_url": args.base_url, "suites": {}}
     for s in suites:
+        p_items = prev_suites.get(s, {}).get("items") if prev_suites else None
         if s == "humaneval":
             res = eval_humaneval(
                 args.base_url, args.model,
                 os.path.join(args.bench_dir, "HumanEval.jsonl.gz"),
-                args.limit_humaneval, args.max_tokens, args.no_think,
+                args.limit_humaneval, args.max_tokens, args.no_think, p_items, args.trunc_threshold,
             )
         elif s == "mmlu_pro":
             res = eval_mmlu_pro(
                 args.base_url, args.model,
                 os.path.join(args.bench_dir, "mmlu_pro_300.json"),
-                args.limit_mmlu, args.max_tokens, args.no_think,
+                args.limit_mmlu, args.max_tokens, args.no_think, p_items, args.trunc_threshold,
             )
         elif s == "gsm8k":
             res = eval_gsm8k(
                 args.base_url, args.model,
                 os.path.join(args.bench_dir, "gsm8k_200.json"),
-                args.limit_gsm8k, args.max_tokens, args.no_think,
+                args.limit_gsm8k, args.max_tokens, args.no_think, p_items, args.trunc_threshold,
             )
         else:
             raise ValueError(f"Unknown suite {s}")
         summary["suites"][s] = res
-        print(f"[SUMMARY] {args.model} | {s}: {res['passed']}/{res['total']} ({res['acc']}%) in {res['elapsed_s']}s", flush=True)
+        print(f"[SUMMARY] {args.model} | {s}: {res['passed']}/{res['total']} ({res['acc']}%) reran={res.get('reran', res['total'])} in {res['elapsed_s']}s", flush=True)
 
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)

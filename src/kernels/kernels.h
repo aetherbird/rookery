@@ -48,6 +48,22 @@ void launch_qk_norm_rope_neox(
     float           rope_freq_base,
     cudaStream_t    stream);
 
+void launch_rope_neox(
+    float *         d_x,
+    const int32_t * d_pos,
+    int             n_tokens,
+    int             n_heads,
+    int             head_dim,
+    float           rope_freq_base,
+    cudaStream_t    stream);
+
+void launch_add_bias_rows(
+    float *       d_y,
+    const float * d_bias,
+    int           T,
+    int           M,
+    cudaStream_t  stream);
+
 void launch_maxwell_qk_norm_rope_kv_write(
     float *         d_q,
     const float *   d_k,
@@ -452,9 +468,18 @@ void launch_mla_kv_norm_rope_write_576(
     const float * d_kv_all,   // [T, 576] = [kv_latent(512), k_pe(64)]
     const float * d_norm_w,   // [512]
     const int32_t * d_pos,    // [T]
-    void * d_kv_cache,        // [max_ctx, 576] (18 BlockQ8_0 or 576 F16 per pos)
-    bool kv_is_q8_0,
+    void * d_kv_cache,        // [max_ctx, 576] (MlaKv576Q8Pos, MlaKv576Q4Pos, or 576 F16 per pos)
+    KvCacheType kv_type,
     int T, float rms_eps, float rope_freq_base, cudaStream_t stream);
+
+inline void launch_mla_kv_norm_rope_write_576(
+    const float * d_kv_all, const float * d_norm_w, const int32_t * d_pos,
+    void * d_kv_cache, bool kv_is_q8_0,
+    int T, float rms_eps, float rope_freq_base, cudaStream_t stream) {
+    launch_mla_kv_norm_rope_write_576(d_kv_all, d_norm_w, d_pos, d_kv_cache,
+                                      kv_is_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16,
+                                      T, rms_eps, rope_freq_base, stream);
+}
 
 void launch_mla_concat_q576(
     const float * d_q_abs,    // [T, n_heads, 512]
@@ -470,10 +495,21 @@ void launch_batched_head_proj_f16(
     cublasHandle_t cublas = nullptr, void * d_scratch = nullptr, size_t scratch_bytes = 0);
 
 void launch_mla_attn_d576_v512(
-    const float * d_q576, const void * d_kv_cache, bool kv_is_q8_0,
+    const float * d_q576, const void * d_kv_cache, KvCacheType kv_type,
     const int32_t * d_pos, float * d_out, void * d_scratch,
     int T, int n_heads, float scale, cudaStream_t stream,
     cublasHandle_t cublas = nullptr, size_t scratch_bytes = 0, int kv_len_max = 0);
+
+inline void launch_mla_attn_d576_v512(
+    const float * d_q576, const void * d_kv_cache, bool kv_is_q8_0,
+    const int32_t * d_pos, float * d_out, void * d_scratch,
+    int T, int n_heads, float scale, cudaStream_t stream,
+    cublasHandle_t cublas = nullptr, size_t scratch_bytes = 0, int kv_len_max = 0) {
+    launch_mla_attn_d576_v512(d_q576, d_kv_cache,
+                              kv_is_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16,
+                              d_pos, d_out, d_scratch,
+                              T, n_heads, scale, stream, cublas, scratch_bytes, kv_len_max);
+}
 
 void launch_mla_head_sigmoid_gate(
     float * d_o,              // [T, n_heads, head_dim] in-place
@@ -641,14 +677,15 @@ void launch_inkling2_sigmoid_gate_mul(
 
 void launch_inkling2_moe_ffn(
     cublasHandle_t cublas,
-    const DeviceTensor & gate_up_exps, // Q8_0 SoA [n_embd, 2*ff, n_expert]
-    const DeviceTensor & down_exps,    // Q8_0 SoA [ff, n_embd, n_expert]
+    const DeviceTensor & gate_up_exps, // Q8_0 / IQ4_NL SoA [n_embd, 2*ff, n_local_expert]
+    const DeviceTensor & down_exps,    // Q8_0 / IQ4_NL SoA [ff, n_embd, n_local_expert]
     const float * d_x,                 // [T, n_embd]
     const int32_t * d_top_ids,         // [T, k_used]
     const float * d_top_w,             // [T, k_used]
     float * d_out,                     // [T, n_embd]
     void * d_scratch, size_t scratch_bytes,
-    int T, int k_used, float situ_beta, float situ_linear_beta, cudaStream_t stream);
+    int T, int k_used, float situ_beta, float situ_linear_beta, cudaStream_t stream,
+    int eid_lo = 0, int eid_hi = -1);
 
 void launch_inkling2_moe_ffn_kquant(
     const DeviceTensor & gate_up_exps, const DeviceTensor & down_exps,
@@ -698,14 +735,34 @@ void launch_qwen_k_norm_rope_d256(
 
 void launch_gqa_kv_write_d256(
     const float * d_k, const float * d_v,
-    void * d_k_cache, void * d_v_cache, bool kv_is_q8_0,
+    void * d_k_cache, void * d_v_cache, KvCacheType kv_type,
     const int32_t * d_pos, int T, int n_kv, cudaStream_t stream);
 
+inline void launch_gqa_kv_write_d256(
+    const float * d_k, const float * d_v,
+    void * d_k_cache, void * d_v_cache, bool kv_is_q8_0,
+    const int32_t * d_pos, int T, int n_kv, cudaStream_t stream) {
+    launch_gqa_kv_write_d256(d_k, d_v, d_k_cache, d_v_cache,
+                             kv_is_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16,
+                             d_pos, T, n_kv, stream);
+}
+
 void launch_gqa_attn_d256(
-    const float * d_q, const void * d_k_cache, const void * d_v_cache, bool kv_is_q8_0,
+    const float * d_q, const void * d_k_cache, const void * d_v_cache, KvCacheType kv_type,
     const int32_t * d_pos, float * d_out, void * d_scratch, size_t scratch_bytes,
     int T, int n_head, int n_kv, float scale,
     cublasHandle_t cublas, int kv_len_max, cudaStream_t stream);
+
+inline void launch_gqa_attn_d256(
+    const float * d_q, const void * d_k_cache, const void * d_v_cache, bool kv_is_q8_0,
+    const int32_t * d_pos, float * d_out, void * d_scratch, size_t scratch_bytes,
+    int T, int n_head, int n_kv, float scale,
+    cublasHandle_t cublas, int kv_len_max, cudaStream_t stream) {
+    launch_gqa_attn_d256(d_q, d_k_cache, d_v_cache,
+                         kv_is_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16,
+                         d_pos, d_out, d_scratch, scratch_bytes,
+                         T, n_head, n_kv, scale, cublas, kv_len_max, stream);
+}
 
 void launch_moe_route_softmax(
     const float * d_logits, int32_t * d_top_ids, float * d_top_w,
@@ -800,7 +857,8 @@ bool try_launch_moe_q3k_q4k_fast(
     const DeviceTensor & gate_shexp, const DeviceTensor & up_shexp, const DeviceTensor & down_shexp,
     const float * d_x, const int32_t * d_top_ids, const float * d_top_w,
     float * d_out, void * d_scratch, size_t scratch_bytes,
-    int T, int k_used, float clamp_exp, float clamp_shexp, cudaStream_t stream);
+    int T, int k_used, float clamp_exp, float clamp_shexp, cudaStream_t stream,
+    int eid_lo = 0, int eid_hi = -1, bool include_shared = true);
 
 bool try_launch_linear_q6k_soa_prefill_sm60_f16(
     cublasHandle_t cublas, const DeviceTensor & W,
@@ -880,6 +938,46 @@ void launch_gemma4_embedding_q4_0(
     const DeviceTensor & tok_embd, const int32_t * d_tokens, float * d_out,
     int n_embd, int n_tokens, cudaStream_t stream);
 
+void launch_gemma4_router_norm_scale(
+    const float * d_x, const float * d_gate_inp_scale, float * d_out,
+    int H, int T, float eps, cudaStream_t stream);
+
+void launch_gemma4_router_norm_gemv_f16(
+    const float * d_x, const float * d_gate_inp_scale,
+    const DeviceTensor & gate_inp_f16, float * d_router,
+    void * d_scratch, size_t scratch_bytes,
+    int H, int T, float eps, cudaStream_t stream);
+
+void launch_gemma4_moe_post_combine(
+    const float * d_attn_res, const float * d_ff_mlp, const float * d_ff_moe,
+    const float * d_post_norm_1, const float * d_post_norm_2, const float * d_post_norm,
+    const float * d_layer_scale, float * d_cur,
+    int H, int T, float eps, cudaStream_t stream);
+
+void launch_gemma4_route_softmax_scale(
+    const float * d_router, const float * d_down_exps_scale,
+    int32_t * d_top_ids, float * d_top_w,
+    int T, int n_expert, int k_used, cudaStream_t stream);
+
+void launch_gemma4_moe_ffn(
+    cublasHandle_t       cublas,
+    const DeviceTensor & gate_up_exps,
+    const DeviceTensor & gate_exps,
+    const DeviceTensor & up_exps,
+    const DeviceTensor & down_exps,
+    const DeviceTensor & down_exps_scale,
+    const float *        d_x,
+    const int32_t *      d_top_ids,
+    const float *        d_top_w,
+    float *              d_out,
+    void *               d_scratch,
+    size_t               scratch_bytes,
+    int                  T,
+    int                  k_used,
+    cudaStream_t         stream,
+    const float *        d_pre_norm_w = nullptr,
+    float                rms_eps = 0.0f);
+
 bool try_launch_gemma4_linear_q4_0(
     cublasHandle_t cublas, const DeviceTensor & W,
     const float * d_x, float * d_y, int T,
@@ -888,7 +986,8 @@ bool try_launch_gemma4_linear_q4_0(
 bool try_launch_gemma4_linear_multi_q4_0(
     const DeviceTensor * const * Ws, float * const * Ys, int n_mat,
     const float * d_x, int T,
-    void * d_scratch, size_t scratch_bytes, cudaStream_t stream);
+    void * d_scratch, size_t scratch_bytes, cudaStream_t stream,
+    const float * d_pre_norm_w = nullptr, float rms_eps = 0.0f);
 
 bool try_launch_gemma4_linear_sm60_f16(
     cublasHandle_t cublas, const DeviceTensor & W,
@@ -899,12 +998,19 @@ bool try_launch_gemma4_ffn_q4_0_sm60(
     cublasHandle_t cublas,
     const DeviceTensor & W_gate, const DeviceTensor & W_up, const DeviceTensor & W_down,
     const float * d_x, float * d_out, int T,
-    void * d_scratch, size_t scratch_bytes, cudaStream_t stream);
+    void * d_scratch, size_t scratch_bytes, cudaStream_t stream,
+    const float * d_pre_norm_w = nullptr, float rms_eps = 0.0f);
 
-// --- Raon-1-mini (4-stream RaonMHC + RDA + NoPE Gated MLA + SiTU-GLU MoE + Reasoning Effort Steering) ---
+// --- Raon-1 family (Raon-1-mini MoE+SiTU & Raon-1-nano Dense+PLE: 4-stream RaonMHC + RDA + NoPE Gated MLA) ---
 void launch_raon_mhc_pre_rmsnorm(
     const float * d_stream, const float * d_mixes,
     const float * d_hc_scale, const float * d_hc_base, const float * d_norm_w,
+    float * d_post_out, float * d_comb_out, float * d_x_norm_out,
+    int n_embd, int n_tokens, float post_factor, float rms_eps, cudaStream_t stream);
+
+void launch_raon_mhc_pre_chart_rmsnorm(
+    const float * d_stream, const float * d_mixes,
+    const float * d_hc_base, const float * d_hc_chart, const float * d_norm_w,
     float * d_post_out, float * d_comb_out, float * d_x_norm_out,
     int n_embd, int n_tokens, float post_factor, float rms_eps, cudaStream_t stream);
 
@@ -926,6 +1032,27 @@ void launch_raon_rda_gate_beta_vscale(
     float * d_decay, const float * d_dt_bias, const float * d_ssm_a,
     float * d_beta, const float * d_rda_delta, float * d_v,
     float gate_lower_bound, int T, int n_heads, int head_dim, cudaStream_t stream);
+
+void launch_raon_rda_deinterleave_qkvg(
+    const float * d_qkvg, const float * d_fab,
+    float * d_q, float * d_k, float * d_v, float * d_gate, float * d_fa,
+    int T, int d_inner, int decay_rank, int fab_dim, cudaStream_t stream);
+
+void launch_raon_rda_packed_gate_beta_vscale(
+    float * d_decay, const float * d_dt_bias, const float * d_fab,
+    float * d_beta, float * d_v,
+    float gate_lower_bound, int T, int n_heads, int head_dim, int decay_rank, cudaStream_t stream);
+
+void launch_raon_fused_swiglu(
+    const float * d_gu, float * d_out,
+    int T, int n_ff, float situ_beta, float situ_linear_beta, cudaStream_t stream);
+
+void launch_raon_ple_sum_streams(
+    const float * d_stream, float * d_sum, int T, int n_embd, cudaStream_t stream);
+
+void launch_raon_ple_norm_add_all_streams(
+    float * d_stream, const float * d_sub, const float * d_norm_w,
+    int T, int n_embd, float rms_eps, cudaStream_t stream);
 
 void launch_raon_mla_split_q(
     const float * d_q_all, float * d_q_nope, float * d_q_pe,

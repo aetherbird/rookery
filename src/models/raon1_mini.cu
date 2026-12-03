@@ -29,28 +29,6 @@ T * dev_alloc(int dev, size_t count) {
     return p;
 }
 
-template <typename T>
-std::vector<T> read_num_arr(const ShardedGguf & sg, const std::string & key, int expected_len, T fallback) {
-    std::vector<T> out(static_cast<size_t>(expected_len), fallback);
-    if (!sg.meta().has_kv(key)) return out;
-    const auto & val = sg.meta().kv(key).data;
-    if (auto * v = std::get_if<std::vector<int64_t>>(&val)) {
-        for (size_t i = 0; i < v->size() && i < out.size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<std::vector<uint64_t>>(&val)) {
-        for (size_t i = 0; i < v->size() && i < out.size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<std::vector<double>>(&val)) {
-        for (size_t i = 0; i < v->size() && i < out.size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    }
-    return out;
-}
-
-std::vector<std::string> read_str_arr(const ShardedGguf & sg, const std::string & key) {
-    if (!sg.meta().has_kv(key)) return {};
-    const auto & val = sg.meta().kv(key).data;
-    if (auto * v = std::get_if<std::vector<std::string>>(&val)) return *v;
-    return {};
-}
-
 } // namespace
 
 Raon1MiniModel::~Raon1MiniModel() {
@@ -78,6 +56,8 @@ Raon1MiniModel::~Raon1MiniModel() {
         if (rt.d_hc_comb)    cudaFree(rt.d_hc_comb);
         if (rt.d_x_norm)     cudaFree(rt.d_x_norm);
         if (rt.d_sub_out)    cudaFree(rt.d_sub_out);
+        if (rt.d_rda_qkvg)   cudaFree(rt.d_rda_qkvg);
+        if (rt.d_rda_fab)    cudaFree(rt.d_rda_fab);
         if (rt.d_rda_q)      cudaFree(rt.d_rda_q);
         if (rt.d_rda_k)      cudaFree(rt.d_rda_k);
         if (rt.d_rda_v)      cudaFree(rt.d_rda_v);
@@ -102,9 +82,16 @@ Raon1MiniModel::~Raon1MiniModel() {
         if (rt.d_mla_gate)   cudaFree(rt.d_mla_gate);
         if (rt.d_ffn_g)      cudaFree(rt.d_ffn_g);
         if (rt.d_ffn_u)      cudaFree(rt.d_ffn_u);
+        if (rt.d_ffn_gu)     cudaFree(rt.d_ffn_gu);
         if (rt.d_router)     cudaFree(rt.d_router);
         if (rt.d_top_ids)    cudaFree(rt.d_top_ids);
         if (rt.d_top_w)      cudaFree(rt.d_top_w);
+        if (rt.d_emb_raw)    cudaFree(rt.d_emb_raw);
+        if (rt.d_ple_raw)    cudaFree(rt.d_ple_raw);
+        if (rt.d_ple_proj)   cudaFree(rt.d_ple_proj);
+        if (rt.d_ple_buf)    cudaFree(rt.d_ple_buf);
+        if (rt.d_ple_sum)    cudaFree(rt.d_ple_sum);
+        if (rt.d_ple_gate)   cudaFree(rt.d_ple_gate);
         if (rt.d_tokens)     cudaFree(rt.d_tokens);
         if (rt.d_pos)        cudaFree(rt.d_pos);
         if (rt.d_logits)     cudaFree(rt.d_logits);
@@ -158,56 +145,8 @@ void Raon1MiniModel::load(const std::string & gguf_path,
 
     const auto t0 = std::chrono::steady_clock::now();
     auto sg = ShardedGguf::open(gguf_path);
-    const std::string arch = sg.get_str("general.architecture", "raon1");
-    const std::string pfx  = arch + ".";
-
-    cfg_.n_layers             = static_cast<int>(sg.get_u64(pfx + "block_count", 25));
-    cfg_.n_dense_lead         = static_cast<int>(sg.get_u64(pfx + "leading_dense_block_count", 1));
-    cfg_.n_embd               = static_cast<int>(sg.get_u64(pfx + "embedding_length", 2560));
-    cfg_.n_ff_dense           = static_cast<int>(sg.get_u64(pfx + "feed_forward_length", 12032));
-    cfg_.n_vocab              = static_cast<int>(sg.get_u64(pfx + "vocab_size", 259840));
-    cfg_.n_head               = static_cast<int>(sg.get_u64(pfx + "attention.head_count", 40));
-    cfg_.rda_head_dim         = static_cast<int>(sg.get_u64(pfx + "kda.head_dim", 128));
-    cfg_.rda_decay_rank       = static_cast<int>(sg.get_u64(pfx + "ssm.time_step_rank", 128));
-    cfg_.rda_conv_kernel      = static_cast<int>(sg.get_u64(pfx + "ssm.conv_kernel", 4));
-    cfg_.rda_gate_lower_bound = static_cast<float>(sg.get_f64(pfx + "kda.gate_lower_bound", -5.0));
-    cfg_.q_lora_rank          = static_cast<int>(sg.get_u64(pfx + "attention.q_lora_rank", 576));
-    cfg_.kv_lora_rank         = static_cast<int>(sg.get_u64(pfx + "attention.kv_lora_rank", 512));
-    cfg_.qk_pe_dim            = static_cast<int>(sg.get_u64(pfx + "rope.dimension_count", 64));
-    cfg_.qk_head_dim_mla      = static_cast<int>(sg.get_u64(pfx + "attention.key_length_mla", 192));
-    cfg_.v_head_dim_mla       = static_cast<int>(sg.get_u64(pfx + "attention.value_length_mla", 128));
-    cfg_.n_expert             = static_cast<int>(sg.get_u64(pfx + "expert_count", 128));
-    cfg_.n_expert_used        = static_cast<int>(sg.get_u64(pfx + "expert_used_count", 6));
-    cfg_.n_ff_exp             = static_cast<int>(sg.get_u64(pfx + "expert_feed_forward_length", 1088));
-    cfg_.n_ff_shexp           = cfg_.n_ff_exp * static_cast<int>(sg.get_u64(pfx + "expert_shared_count", 1));
-    cfg_.expert_weights_norm  = sg.get_bool(pfx + "expert_weights_norm", true);
-    cfg_.expert_weights_scale = static_cast<float>(sg.get_f64(pfx + "expert_weights_scale", 1.0));
-    cfg_.situ_beta            = static_cast<float>(sg.get_f64(pfx + "activation.situ_beta", 4.0));
-    cfg_.situ_linear_beta     = static_cast<float>(sg.get_f64(pfx + "activation.situ_linear_beta", 25.0));
-    cfg_.hc_mult              = static_cast<int>(sg.get_u64(pfx + "hyper_connection.count", 4));
-    cfg_.hc_eps               = static_cast<float>(sg.get_f64(pfx + "hyper_connection.epsilon", 1e-5));
-    cfg_.hc_post_factor       = static_cast<float>(sg.get_f64(pfx + "hyper_connection.magnitude", 2.0));
-    cfg_.rms_eps              = static_cast<float>(sg.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-5));
-    cfg_.mla_latent_rms_eps   = static_cast<float>(sg.get_f64(pfx + "attention.latent_norm_rms_epsilon", 1e-6));
-    cfg_.max_ctx              = max_ctx;
-    cfg_.kv_q8_0              = kv_q8_0;
-    cfg_.head_count_kv        = read_num_arr<int>(sg, pfx + "attention.head_count_kv", cfg_.n_layers, 0);
-
-    cfg_.default_reasoning_effort = sg.get_str(pfx + "reasoning_effort.default", "high");
-    const auto eff_names  = read_str_arr(sg, pfx + "reasoning_effort.names");
-    const auto eff_alphas = read_num_arr<float>(sg, pfx + "reasoning_effort.alpha", static_cast<int>(eff_names.size()), 0.0f);
-    cfg_.reasoning_effort_alpha.clear();
-    for (size_t i = 0; i < eff_names.size(); ++i) {
-        cfg_.reasoning_effort_alpha[eff_names[i]] = eff_alphas[i];
-    }
-    if (cfg_.reasoning_effort_alpha.empty()) {
-        cfg_.reasoning_effort_alpha = {{"low", 0.3f}, {"medium", 0.1f}, {"high", 0.05f}, {"xhigh", 0.02f}, {"max", 0.0f}};
-    }
+    cfg_ = parse_raon1_config(sg, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16);
     set_reasoning_effort(cfg_.default_reasoning_effort);
-
-    if (cfg_.kv_lora_rank != 512 || cfg_.qk_pe_dim != 64 || cfg_.hc_mult != 4) {
-        throw std::runtime_error("Raon1MiniModel expects kv_lora_rank=512, qk_pe_dim=64, hc_mult=4");
-    }
 
     // Partition layers across GPUs proportionally to split_weights (or free VRAM minus headroom!)
     std::vector<float> sw = split_weights;
@@ -237,7 +176,8 @@ void Raon1MiniModel::load(const std::string & gguf_path,
         cur_l += count;
     }
 
-    const int last_dev = gpu_ids.back();
+    const int first_dev  = gpu_ids.front();
+    const int last_dev   = gpu_ids.back();
     layers_.resize(cfg_.n_layers);
     rda_conv_q_.resize(cfg_.n_layers, nullptr);
     rda_conv_k_.resize(cfg_.n_layers, nullptr);
@@ -245,11 +185,22 @@ void Raon1MiniModel::load(const std::string & gguf_path,
     rda_state_.resize(cfg_.n_layers, nullptr);
     mla_kv_cache_.resize(cfg_.n_layers, nullptr);
 
-    const int d_inner    = cfg_.n_head * cfg_.rda_head_dim; // 5120
-    const int kv_dim_tot = cfg_.kv_lora_rank + cfg_.qk_pe_dim; // 576
+    max_rda_head_ = 1;
+    max_mla_head_ = 1;
+    for (int il = 0; il < cfg_.n_layers; ++il) {
+        const bool is_rda = (il < static_cast<int>(cfg_.head_count_kv.size()) && cfg_.head_count_kv[il] == 0);
+        const int  nh     = (il < static_cast<int>(cfg_.head_count.size())) ? cfg_.head_count[il] : cfg_.n_head;
+        if (is_rda) max_rda_head_ = std::max(max_rda_head_, nh);
+        else        max_mla_head_ = std::max(max_mla_head_, nh);
+    }
+    const int d_inner_max = max_rda_head_ * cfg_.rda_head_dim;
+    const int kv_dim_tot  = cfg_.kv_lora_rank + cfg_.qk_pe_dim; // 576
     const size_t mla_kv_bytes = kv_q8_0
         ? static_cast<size_t>(cfg_.max_ctx) * 640
         : static_cast<size_t>(cfg_.max_ctx) * kv_dim_tot * sizeof(uint16_t);
+
+    bool any_packed_rda   = false;
+    bool any_fused_ffn_up = false;
 
     // Parallel multi-GPU weight upload
     std::vector<std::thread> load_threads;
@@ -261,47 +212,73 @@ void Raon1MiniModel::load(const std::string & gguf_path,
                 cuda_ok(cudaSetDevice(dev), "raon1 parallel load setDevice");
                 if (gi == 0) {
                     tok_embd_ = pool_.upload(sg, "token_embd.weight", dev, false);
+                    if (cfg_.has_ple()) {
+                        per_layer_tok_embd_   = pool_.upload(sg, "per_layer_token_embd.weight", dev, false);
+                        per_layer_model_proj_ = pool_.upload(sg, "per_layer_model_proj.weight", dev, false);
+                        per_layer_proj_norm_  = pool_.upload(sg, "per_layer_proj_norm.weight",  dev, false);
+                    }
                 }
                 if (gi + 1 == runtimes_.size()) {
                     output_norm_ = pool_.upload(sg, "output_norm.weight", dev, false);
-                    output_      = pool_.upload(sg, "output.weight",      dev, false);
+                    output_      = pool_.upload(sg, "output.weight",      dev, false, false);
+                    if (!output_.valid()) {
+                        cfg_.tied_embeddings = true;
+                        output_ = (first_dev == last_dev)
+                            ? tok_embd_
+                            : pool_.upload(sg, "token_embd.weight", dev, false);
+                    }
                 }
                 for (int il = runtimes_[gi].layer_start; il < runtimes_[gi].layer_end; ++il) {
                     auto & L = layers_[il];
                     const std::string p = "blk." + std::to_string(il) + ".";
                     L.device = dev;
                     L.is_rda = (il < static_cast<int>(cfg_.head_count_kv.size()) && cfg_.head_count_kv[il] == 0);
+                    L.n_head = (il < static_cast<int>(cfg_.head_count.size())) ? cfg_.head_count[il] : cfg_.n_head;
 
                     L.attn_norm = pool_.upload(sg, p + "attn_norm.weight", dev, false);
                     L.ffn_norm  = pool_.upload(sg, p + "ffn_norm.weight",  dev, false);
 
                     L.hc_attn_fn    = pool_.upload(sg, p + "hc_attn_fn.weight",    dev, false);
-                    L.hc_attn_scale = pool_.upload(sg, p + "hc_attn_scale.weight", dev, false);
                     L.hc_attn_base  = pool_.upload(sg, p + "hc_attn_base.weight",  dev, false);
-                    L.hc_ffn_fn     = pool_.upload(sg, p + "hc_ffn_fn.weight",     dev, false);
-                    L.hc_ffn_scale  = pool_.upload(sg, p + "hc_ffn_scale.weight",  dev, false);
-                    L.hc_ffn_base   = pool_.upload(sg, p + "hc_ffn_base.weight",   dev, false);
+                    L.hc_attn_chart = pool_.upload(sg, p + "hc_attn_chart.weight", dev, false, false);
+                    L.uses_hc_chart = L.hc_attn_chart.valid();
+                    if (!L.uses_hc_chart) {
+                        L.hc_attn_scale = pool_.upload(sg, p + "hc_attn_scale.weight", dev, false);
+                    }
+                    L.hc_ffn_fn    = pool_.upload(sg, p + "hc_ffn_fn.weight",    dev, false);
+                    L.hc_ffn_base  = pool_.upload(sg, p + "hc_ffn_base.weight",  dev, false);
+                    if (L.uses_hc_chart) {
+                        L.hc_ffn_chart = pool_.upload(sg, p + "hc_ffn_chart.weight", dev, false);
+                    } else {
+                        L.hc_ffn_scale = pool_.upload(sg, p + "hc_ffn_scale.weight", dev, false);
+                    }
 
                     if (L.is_rda) {
-                        L.wq          = pool_.upload(sg, p + "attn_q.weight",       dev, false);
-                        L.wk          = pool_.upload(sg, p + "attn_k.weight",       dev, false);
-                        L.wv          = pool_.upload(sg, p + "attn_v.weight",       dev, false);
-                        L.wo          = pool_.upload(sg, p + "attn_output.weight",  dev, false);
-                        L.ssm_conv_q  = pool_.upload(sg, p + "ssm_conv1d_q.weight", dev, false);
-                        L.ssm_conv_k  = pool_.upload(sg, p + "ssm_conv1d_k.weight", dev, false);
-                        L.ssm_conv_v  = pool_.upload(sg, p + "ssm_conv1d_v.weight", dev, false);
-                        // Convert tiny BF16 RDA control projections to FP16 -> cublasHgemm on sm_60 + fused LDG.128 decode!
+                        const int d_inner = L.n_head * cfg_.rda_head_dim;
+                        L.wqkv = pool_.upload(sg, p + "attn_qkv.weight", dev, false, false);
+                        L.uses_packed_rda = L.wqkv.valid();
+                        L.wo = pool_.upload(sg, p + "attn_output.weight", dev, false);
                         L.ssm_f_a     = pool_.upload(sg, p + "ssm_f_a.weight",      dev, true);
                         L.ssm_f_b     = pool_.upload(sg, p + "ssm_f_b.weight",      dev, true);
                         L.ssm_dt_bias = pool_.upload(sg, p + "ssm_dt.bias",         dev, false);
-                        L.ssm_a       = pool_.upload(sg, p + "ssm_a",               dev, false);
-                        L.ssm_beta    = pool_.upload(sg, p + "ssm_beta.weight",     dev, true);
-                        L.ssm_rda     = pool_.upload(sg, p + "ssm_rda.weight",      dev, true);
-                        L.ssm_g       = pool_.upload(sg, p + "ssm_g.weight",        dev, false);
                         L.ssm_norm    = pool_.upload(sg, p + "ssm_norm.weight",     dev, false);
+                        if (L.uses_packed_rda) {
+                            L.ssm_conv1d = pool_.upload(sg, p + "ssm_conv1d.weight", dev, false);
+                        } else {
+                            L.wq          = pool_.upload(sg, p + "attn_q.weight",       dev, false);
+                            L.wk          = pool_.upload(sg, p + "attn_k.weight",       dev, false);
+                            L.wv          = pool_.upload(sg, p + "attn_v.weight",       dev, false);
+                            L.ssm_conv_q  = pool_.upload(sg, p + "ssm_conv1d_q.weight", dev, false);
+                            L.ssm_conv_k  = pool_.upload(sg, p + "ssm_conv1d_k.weight", dev, false);
+                            L.ssm_conv_v  = pool_.upload(sg, p + "ssm_conv1d_v.weight", dev, false);
+                            L.ssm_a       = pool_.upload(sg, p + "ssm_a",               dev, false);
+                            L.ssm_beta    = pool_.upload(sg, p + "ssm_beta.weight",     dev, true);
+                            L.ssm_rda     = pool_.upload(sg, p + "ssm_rda.weight",      dev, true);
+                            L.ssm_g       = pool_.upload(sg, p + "ssm_g.weight",        dev, false);
+                        }
 
                         const size_t conv_n = static_cast<size_t>(cfg_.rda_conv_kernel - 1) * d_inner;
-                        const size_t ssm_n  = static_cast<size_t>(cfg_.n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim;
+                        const size_t ssm_n  = static_cast<size_t>(L.n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim;
                         rda_conv_q_[il] = dev_alloc<float>(dev, conv_n);
                         rda_conv_k_[il] = dev_alloc<float>(dev, conv_n);
                         rda_conv_v_[il] = dev_alloc<float>(dev, conv_n);
@@ -319,8 +296,13 @@ void Raon1MiniModel::load(const std::string & gguf_path,
                     }
 
                     if (il < cfg_.n_dense_lead) {
-                        L.ffn_gate = pool_.upload(sg, p + "ffn_gate.weight", dev, false);
-                        L.ffn_up   = pool_.upload(sg, p + "ffn_up.weight",   dev, false);
+                        L.ffn_gate = pool_.upload(sg, p + "ffn_gate.weight", dev, false, false);
+                        if (L.ffn_gate.valid()) {
+                            L.ffn_up = pool_.upload(sg, p + "ffn_up.weight", dev, false);
+                        } else {
+                            L.uses_fused_ffn_up = true;
+                            L.ffn_up_fused = pool_.upload(sg, p + "ffn_up.weight", dev, false);
+                        }
                         L.ffn_down = pool_.upload(sg, p + "ffn_down.weight", dev, false);
                     } else {
                         L.ffn_gate_inp     = pool_.upload(sg, p + "ffn_gate_inp.weight",     dev, false);
@@ -331,7 +313,13 @@ void Raon1MiniModel::load(const std::string & gguf_path,
                         L.ffn_gate_shexp   = pool_.upload(sg, p + "ffn_gate_shexp.weight",   dev, false);
                         L.ffn_up_shexp     = pool_.upload(sg, p + "ffn_up_shexp.weight",     dev, false);
                         L.ffn_down_shexp   = pool_.upload(sg, p + "ffn_down_shexp.weight",   dev, false);
-                        L.ffn_effort_steer = pool_.upload(sg, p + "ffn_effort_steer.weight", dev, false, false);
+                    }
+                    L.ffn_effort_steer = pool_.upload(sg, p + "ffn_effort_steer.weight", dev, false, false);
+
+                    if (cfg_.has_ple()) {
+                        L.per_layer_inp_gate  = pool_.upload(sg, p + "inp_gate.weight",  dev, false);
+                        L.per_layer_proj      = pool_.upload(sg, p + "proj.weight",      dev, false);
+                        L.per_layer_post_norm = pool_.upload(sg, p + "post_norm.weight", dev, false);
                     }
                 }
                 cuda_ok(cudaDeviceSynchronize(), "raon1 parallel load sync");
@@ -342,6 +330,14 @@ void Raon1MiniModel::load(const std::string & gguf_path,
     }
     for (auto & th : load_threads) th.join();
     for (auto & ep : load_errs) if (ep) std::rethrow_exception(ep);
+
+    // Ensure tied output_ on single GPU got tok_embd_ (in case last_dev == first_dev ran in parallel — single GPU is gi=0!)
+    if (cfg_.tied_embeddings && !output_.valid()) output_ = tok_embd_;
+    cfg_.n_vocab = static_cast<int>(output_.ne[1]);
+    for (const auto & L : layers_) {
+        if (L.uses_packed_rda)   any_packed_rda = true;
+        if (L.uses_fused_ffn_up) any_fused_ffn_up = true;
+    }
 
     // Release weight staging buffers BEFORE allocating KV caches & runtime scratch!
     pool_.release_staging();
@@ -371,37 +367,57 @@ void Raon1MiniModel::load(const std::string & gguf_path,
         rt.d_x_norm     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_embd);
         rt.d_sub_out    = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_embd);
 
-        rt.d_rda_q      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_k      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_v      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_qc     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_kc     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_vc     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
+        if (any_packed_rda) {
+            rt.d_rda_qkvg = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * 4 * d_inner_max);
+            rt.d_rda_fab  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * (cfg_.rda_decay_rank + 2 * max_rda_head_));
+        }
+        rt.d_rda_q      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_k      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_v      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_qc     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_kc     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_vc     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
         rt.d_rda_fa     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.rda_decay_rank);
-        rt.d_rda_decay  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_beta   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head);
-        rt.d_rda_delta  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head);
-        rt.d_rda_out    = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
-        rt.d_rda_gate   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner);
+        rt.d_rda_decay  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_beta   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_rda_head_);
+        rt.d_rda_delta  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_rda_head_);
+        rt.d_rda_out    = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
+        rt.d_rda_gate   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * d_inner_max);
 
         rt.d_mla_qr     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.q_lora_rank);
-        rt.d_mla_qall   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * cfg_.qk_head_dim_mla);
-        rt.d_mla_qnope  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * qk_nope);
-        rt.d_mla_qpe    = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * cfg_.qk_pe_dim);
-        rt.d_mla_qabs   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * cfg_.kv_lora_rank);
-        rt.d_mla_q576   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * kv_dim_tot);
+        rt.d_mla_qall   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * cfg_.qk_head_dim_mla);
+        rt.d_mla_qnope  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * qk_nope);
+        rt.d_mla_qpe    = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * cfg_.qk_pe_dim);
+        rt.d_mla_qabs   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * cfg_.kv_lora_rank);
+        rt.d_mla_q576   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * kv_dim_tot);
         rt.d_mla_kvall  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * kv_dim_tot);
-        rt.d_mla_olat   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * cfg_.kv_lora_rank);
-        rt.d_mla_o      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * cfg_.v_head_dim_mla);
-        rt.d_mla_gate   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_head * cfg_.v_head_dim_mla);
+        rt.d_mla_olat   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * cfg_.kv_lora_rank);
+        rt.d_mla_o      = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * cfg_.v_head_dim_mla);
+        rt.d_mla_gate   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * max_mla_head_ * cfg_.v_head_dim_mla);
 
         if (rt.layer_start < cfg_.n_dense_lead) {
             rt.d_ffn_g = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_ff_dense);
             rt.d_ffn_u = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_ff_dense);
+            if (any_fused_ffn_up) {
+                rt.d_ffn_gu = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * 2 * cfg_.n_ff_dense);
+            }
         }
-        rt.d_router    = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_expert);
-        rt.d_top_ids   = dev_alloc<int32_t>(dev, static_cast<size_t>(Tmax) * cfg_.n_expert_used);
-        rt.d_top_w     = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_expert_used);
+        if (cfg_.has_moe()) {
+            rt.d_router  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_expert);
+            rt.d_top_ids = dev_alloc<int32_t>(dev, static_cast<size_t>(Tmax) * cfg_.n_expert_used);
+            rt.d_top_w   = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_expert_used);
+        }
+        if (cfg_.has_ple()) {
+            const size_t ple_tot = static_cast<size_t>(Tmax) * cfg_.n_layers * cfg_.n_embd_per_layer;
+            if (gi == 0) {
+                rt.d_emb_raw  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_embd);
+                rt.d_ple_raw  = dev_alloc<float>(dev, ple_tot);
+                rt.d_ple_proj = dev_alloc<float>(dev, ple_tot);
+            }
+            rt.d_ple_buf  = dev_alloc<float>(dev, ple_tot);
+            rt.d_ple_sum  = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_embd);
+            rt.d_ple_gate = dev_alloc<float>(dev, static_cast<size_t>(Tmax) * cfg_.n_embd_per_layer);
+        }
 
         rt.d_tokens    = dev_alloc<int32_t>(dev, Tmax);
         rt.d_pos       = dev_alloc<int32_t>(dev, Tmax);
@@ -420,11 +436,11 @@ void Raon1MiniModel::load(const std::string & gguf_path,
     reset_state();
 
     const auto t1 = std::chrono::steady_clock::now();
-    std::printf("[Raon1Mini] Loaded %s (%d layers: %d dense + %d MoE[%d/%d, ff=%d], n_embd=%d, hc=%d, n_head=%d, ctx=%d, kv=%s, effort=%s[%.2f]) in %.2f s\n",
-                sg.get_str("general.name", "Raon-1-mini").c_str(),
+    std::printf("[Raon1-CUDA] Loaded %s (%d layers: %d dense + %d MoE[%d/%d, ff=%d], n_embd=%d, hc=%d, ple=%d, heads=%d/%d, ctx=%d, kv=%s, effort=%s[%.2f]) in %.2f s\n",
+                cfg_.model_name.c_str(),
                 cfg_.n_layers, cfg_.n_dense_lead, cfg_.n_layers - cfg_.n_dense_lead,
                 cfg_.n_expert_used, cfg_.n_expert, cfg_.n_ff_exp,
-                cfg_.n_embd, cfg_.hc_mult, cfg_.n_head,
+                cfg_.n_embd, cfg_.hc_mult, cfg_.n_embd_per_layer, max_rda_head_, max_mla_head_,
                 cfg_.max_ctx, kv_q8_0 ? "Q8_0" : "F16",
                 cur_effort_.c_str(), effort_alpha_,
                 std::chrono::duration<double>(t1 - t0).count());
@@ -441,20 +457,18 @@ void Raon1MiniModel::load(const std::string & gguf_path,
 }
 
 void Raon1MiniModel::reset_state() {
-    const int d_inner = cfg_.n_head * cfg_.rda_head_dim;
     for (int il = 0; il < cfg_.n_layers; ++il) {
         if (!layers_[il].is_rda) continue;
+        const int d_inner = layers_[il].n_head * cfg_.rda_head_dim;
         cuda_ok(cudaSetDevice(layers_[il].device), "raon1 reset setDevice");
         cuda_ok(cudaMemset(rda_conv_q_[il], 0, static_cast<size_t>(cfg_.rda_conv_kernel - 1) * d_inner * sizeof(float)), "zero cq");
         cuda_ok(cudaMemset(rda_conv_k_[il], 0, static_cast<size_t>(cfg_.rda_conv_kernel - 1) * d_inner * sizeof(float)), "zero ck");
         cuda_ok(cudaMemset(rda_conv_v_[il], 0, static_cast<size_t>(cfg_.rda_conv_kernel - 1) * d_inner * sizeof(float)), "zero cv");
-        cuda_ok(cudaMemset(rda_state_[il],  0, static_cast<size_t>(cfg_.n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim * sizeof(float)), "zero ssm");
+        cuda_ok(cudaMemset(rda_state_[il],  0, static_cast<size_t>(layers_[il].n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim * sizeof(float)), "zero ssm");
     }
 }
 
 void Raon1MiniModel::save_rda_checkpoint(RdaCheckpoint & out, int pos) const {
-    const size_t conv_n = static_cast<size_t>(cfg_.rda_conv_kernel - 1) * cfg_.n_head * cfg_.rda_head_dim;
-    const size_t ssm_n  = static_cast<size_t>(cfg_.n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim;
     out.pos = pos;
     out.conv_q.resize(cfg_.n_layers);
     out.conv_k.resize(cfg_.n_layers);
@@ -465,6 +479,8 @@ void Raon1MiniModel::save_rda_checkpoint(RdaCheckpoint & out, int pos) const {
         cuda_ok(cudaSetDevice(rt.device), "raon1 save_cp setDevice");
         for (int il = rt.layer_start; il < rt.layer_end; ++il) {
             if (!layers_[il].is_rda) continue;
+            const size_t conv_n = static_cast<size_t>(cfg_.rda_conv_kernel - 1) * layers_[il].n_head * cfg_.rda_head_dim;
+            const size_t ssm_n  = static_cast<size_t>(layers_[il].n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim;
             out.conv_q[il].resize(conv_n);
             out.conv_k[il].resize(conv_n);
             out.conv_v[il].resize(conv_n);
@@ -482,12 +498,12 @@ void Raon1MiniModel::save_rda_checkpoint(RdaCheckpoint & out, int pos) const {
 }
 
 void Raon1MiniModel::restore_rda_checkpoint(const RdaCheckpoint & cp) {
-    const size_t conv_n = static_cast<size_t>(cfg_.rda_conv_kernel - 1) * cfg_.n_head * cfg_.rda_head_dim;
-    const size_t ssm_n  = static_cast<size_t>(cfg_.n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim;
     for (const auto & rt : runtimes_) {
         cuda_ok(cudaSetDevice(rt.device), "raon1 restore_cp setDevice");
         for (int il = rt.layer_start; il < rt.layer_end; ++il) {
             if (!layers_[il].is_rda) continue;
+            const size_t conv_n = static_cast<size_t>(cfg_.rda_conv_kernel - 1) * layers_[il].n_head * cfg_.rda_head_dim;
+            const size_t ssm_n  = static_cast<size_t>(layers_[il].n_head) * cfg_.rda_head_dim * cfg_.rda_head_dim;
             cuda_ok(cudaMemcpyAsync(rda_conv_q_[il], cp.conv_q[il].data(), conv_n * sizeof(float), cudaMemcpyHostToDevice, rt.stream), "rest cq");
             cuda_ok(cudaMemcpyAsync(rda_conv_k_[il], cp.conv_k[il].data(), conv_n * sizeof(float), cudaMemcpyHostToDevice, rt.stream), "rest ck");
             cuda_ok(cudaMemcpyAsync(rda_conv_v_[il], cp.conv_v[il].data(), conv_n * sizeof(float), cudaMemcpyHostToDevice, rt.stream), "rest cv");
@@ -504,7 +520,6 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
     auto & rt = runtimes_[gi];
     cuda_ok(cudaSetDevice(rt.device), "raon1 seg setDevice");
 
-    const int   d_inner   = cfg_.n_head * cfg_.rda_head_dim; // 5120
     const int   qk_nope   = cfg_.qk_head_dim_mla - cfg_.qk_pe_dim; // 128
     const float rda_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.rda_head_dim));
     const float mla_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.qk_head_dim_mla));
@@ -546,11 +561,27 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
     if (gi == 0) {
         // Expands embedding directly into all 4 streams: [T, 4, n_embd]!
         launch_embedding_lookup(tok_embd_, rt.d_tokens, s_cur, cfg_.n_embd, cfg_.hc_mult, T, rt.stream);
+        if (cfg_.has_ple()) {
+            const int ple_dim = cfg_.n_embd_per_layer;
+            const int ple_tot = cfg_.n_layers * ple_dim;
+            launch_embedding_lookup(tok_embd_, rt.d_tokens, rt.d_emb_raw, cfg_.n_embd, 1, T, rt.stream);
+            launch_embedding_lookup(per_layer_tok_embd_, rt.d_tokens, rt.d_ple_raw, ple_tot, 1, T, rt.stream);
+            linear_fast(per_layer_model_proj_, rt.d_emb_raw, rt.d_ple_proj);
+            // Passing n_embd=1 matches Raon-1-nano: (RMSNorm(W_mp @ e, rms_eps) + sqrt(ple_dim) * raw) / sqrt(2)
+            launch_gemma4_ple_combine(rt.d_ple_proj, rt.d_ple_raw,
+                                      static_cast<const float *>(per_layer_proj_norm_.ptr),
+                                      rt.d_ple_buf, T, cfg_.n_layers, 1, ple_dim, cfg_.rms_eps, rt.stream);
+        }
     }
+
+    auto is_dense_fp_dtype = [](DType dt) {
+        return dt == DType::F16 || dt == DType::BF16 || dt == DType::F32;
+    };
 
     bool attn_mixes_ready = false;
     for (int il = rt.layer_start; il < rt.layer_end; ++il) {
         const auto & L = layers_[il];
+        const int n_h = L.n_head;
 
         // --- Site 1: Attention RaonMHC route + aggregate + RMSNorm ---
         mark(ms_mhc, [&] {
@@ -559,85 +590,129 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
                                            cfg_.hc_mult * cfg_.n_embd, 17, T, cfg_.hc_eps, rt.stream);
             }
             attn_mixes_ready = false;
-            launch_raon_mhc_pre_rmsnorm(s_cur, rt.d_hc_mixes,
-                                        static_cast<const float *>(L.hc_attn_scale.ptr),
-                                        static_cast<const float *>(L.hc_attn_base.ptr),
-                                        static_cast<const float *>(L.attn_norm.ptr),
-                                        rt.d_hc_post, rt.d_hc_comb, rt.d_x_norm,
-                                        cfg_.n_embd, T, cfg_.hc_post_factor, cfg_.rms_eps, rt.stream);
+            if (L.uses_hc_chart) {
+                launch_raon_mhc_pre_chart_rmsnorm(s_cur, rt.d_hc_mixes,
+                                                  static_cast<const float *>(L.hc_attn_base.ptr),
+                                                  static_cast<const float *>(L.hc_attn_chart.ptr),
+                                                  static_cast<const float *>(L.attn_norm.ptr),
+                                                  rt.d_hc_post, rt.d_hc_comb, rt.d_x_norm,
+                                                  cfg_.n_embd, T, cfg_.hc_post_factor, cfg_.rms_eps, rt.stream);
+            } else {
+                launch_raon_mhc_pre_rmsnorm(s_cur, rt.d_hc_mixes,
+                                            static_cast<const float *>(L.hc_attn_scale.ptr),
+                                            static_cast<const float *>(L.hc_attn_base.ptr),
+                                            static_cast<const float *>(L.attn_norm.ptr),
+                                            rt.d_hc_post, rt.d_hc_comb, rt.d_x_norm,
+                                            cfg_.n_embd, T, cfg_.hc_post_factor, cfg_.rms_eps, rt.stream);
+            }
         });
 
         // --- Attention branch: RDA or NoPE Gated MLA ---
         if (L.is_rda) {
-            mark(ms_rda_proj, [&] {
-                if (T < 16) {
-                    const DeviceTensor * iq_ws[4] = { &L.wq, &L.wk, &L.wv, &L.ssm_g };
-                    float * iq_ys[4] = { rt.d_rda_q, rt.d_rda_k, rt.d_rda_v, rt.d_rda_gate };
-                    if (!try_launch_raon_linear_multi_iq4_xs(iq_ws, iq_ys, 4, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, rt.stream)) {
+            const int d_inner = n_h * cfg_.rda_head_dim;
+            if (L.uses_packed_rda) {
+                const int rank    = cfg_.rda_decay_rank;
+                const int fab_dim = rank + 2 * n_h;
+                mark(ms_rda_proj, [&] {
+                    linear_fast(L.wqkv, rt.d_x_norm, rt.d_rda_qkvg);
+                    launch_linear(rt.cublas, L.ssm_f_a, rt.d_x_norm, rt.d_rda_fab, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                    launch_raon_rda_deinterleave_qkvg(rt.d_rda_qkvg, rt.d_rda_fab,
+                                                      rt.d_rda_q, rt.d_rda_k, rt.d_rda_v, rt.d_rda_gate, rt.d_rda_fa,
+                                                      T, d_inner, rank, fab_dim, rt.stream);
+                    launch_linear(rt.cublas, L.ssm_f_b, rt.d_rda_fa, rt.d_rda_decay, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                });
+
+                mark(ms_rda_conv, [&] {
+                    const float * cw = static_cast<const float *>(L.ssm_conv1d.ptr);
+                    launch_ssm_conv1d_silu_qkv_l2(
+                        rt.d_rda_q, rt.d_rda_k, rt.d_rda_v,
+                        cw + 0 * static_cast<size_t>(d_inner) * 4,
+                        cw + 1 * static_cast<size_t>(d_inner) * 4,
+                        cw + 2 * static_cast<size_t>(d_inner) * 4,
+                        rda_conv_q_[il], rda_conv_k_[il], rda_conv_v_[il],
+                        rt.d_rda_qc, rt.d_rda_kc, rt.d_rda_vc,
+                        T, n_h, 1e-6f, rt.stream);
+
+                    launch_raon_rda_packed_gate_beta_vscale(
+                        rt.d_rda_decay, static_cast<const float *>(L.ssm_dt_bias.ptr),
+                        rt.d_rda_fab, rt.d_rda_beta, rt.d_rda_vc,
+                        cfg_.rda_gate_lower_bound, T, n_h, cfg_.rda_head_dim, rank, rt.stream);
+                });
+            } else {
+                mark(ms_rda_proj, [&] {
+                    if (T < 16) {
+                        const DeviceTensor * iq_ws[4] = { &L.wq, &L.wk, &L.wv, &L.ssm_g };
+                        float * iq_ys[4] = { rt.d_rda_q, rt.d_rda_k, rt.d_rda_v, rt.d_rda_gate };
+                        if (!try_launch_raon_linear_multi_iq4_xs(iq_ws, iq_ys, 4, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, rt.stream)) {
+                            linear_fast(L.wq,    rt.d_x_norm, rt.d_rda_q);
+                            linear_fast(L.wk,    rt.d_x_norm, rt.d_rda_k);
+                            linear_fast(L.wv,    rt.d_x_norm, rt.d_rda_v);
+                            linear_fast(L.ssm_g, rt.d_x_norm, rt.d_rda_gate);
+                        }
+                        const DeviceTensor * f16_ws[3] = { &L.ssm_beta, &L.ssm_rda, &L.ssm_f_a };
+                        float * f16_ys[3] = { rt.d_rda_beta, rt.d_rda_delta, rt.d_rda_fa };
+                        if (!try_launch_raon_linear_multi_f16(f16_ws, f16_ys, 3, rt.d_x_norm, T, rt.stream)) {
+                            launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_rda_beta,  T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                            launch_linear(rt.cublas, L.ssm_rda,  rt.d_x_norm, rt.d_rda_delta, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                            launch_linear(rt.cublas, L.ssm_f_a,  rt.d_x_norm, rt.d_rda_fa,    T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                        }
+                        const DeviceTensor * fb_w[1] = { &L.ssm_f_b };
+                        float * fb_y[1] = { rt.d_rda_decay };
+                        if (!try_launch_raon_linear_multi_f16(fb_w, fb_y, 1, rt.d_rda_fa, T, rt.stream)) {
+                            launch_linear(rt.cublas, L.ssm_f_b, rt.d_rda_fa, rt.d_rda_decay, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                        }
+                    } else {
                         linear_fast(L.wq,    rt.d_x_norm, rt.d_rda_q);
                         linear_fast(L.wk,    rt.d_x_norm, rt.d_rda_k);
                         linear_fast(L.wv,    rt.d_x_norm, rt.d_rda_v);
                         linear_fast(L.ssm_g, rt.d_x_norm, rt.d_rda_gate);
-                    }
-                    const DeviceTensor * f16_ws[3] = { &L.ssm_beta, &L.ssm_rda, &L.ssm_f_a };
-                    float * f16_ys[3] = { rt.d_rda_beta, rt.d_rda_delta, rt.d_rda_fa };
-                    if (!try_launch_raon_linear_multi_f16(f16_ws, f16_ys, 3, rt.d_x_norm, T, rt.stream)) {
                         launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_rda_beta,  T, rt.d_scratch, rt.scratch_bytes, rt.stream);
                         launch_linear(rt.cublas, L.ssm_rda,  rt.d_x_norm, rt.d_rda_delta, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
                         launch_linear(rt.cublas, L.ssm_f_a,  rt.d_x_norm, rt.d_rda_fa,    T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                        launch_linear(rt.cublas, L.ssm_f_b,  rt.d_rda_fa, rt.d_rda_decay, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
                     }
-                    const DeviceTensor * fb_w[1] = { &L.ssm_f_b };
-                    float * fb_y[1] = { rt.d_rda_decay };
-                    if (!try_launch_raon_linear_multi_f16(fb_w, fb_y, 1, rt.d_rda_fa, T, rt.stream)) {
-                        launch_linear(rt.cublas, L.ssm_f_b, rt.d_rda_fa, rt.d_rda_decay, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                    }
-                } else {
-                    linear_fast(L.wq,    rt.d_x_norm, rt.d_rda_q);
-                    linear_fast(L.wk,    rt.d_x_norm, rt.d_rda_k);
-                    linear_fast(L.wv,    rt.d_x_norm, rt.d_rda_v);
-                    linear_fast(L.ssm_g, rt.d_x_norm, rt.d_rda_gate);
-                    launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_rda_beta,  T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                    launch_linear(rt.cublas, L.ssm_rda,  rt.d_x_norm, rt.d_rda_delta, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                    launch_linear(rt.cublas, L.ssm_f_a,  rt.d_x_norm, rt.d_rda_fa,    T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                    launch_linear(rt.cublas, L.ssm_f_b,  rt.d_rda_fa, rt.d_rda_decay, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                }
-            });
+                });
 
-            mark(ms_rda_conv, [&] {
-                launch_ssm_conv1d_silu_qkv_l2(
-                    rt.d_rda_q, rt.d_rda_k, rt.d_rda_v,
-                    static_cast<const float *>(L.ssm_conv_q.ptr),
-                    static_cast<const float *>(L.ssm_conv_k.ptr),
-                    static_cast<const float *>(L.ssm_conv_v.ptr),
-                    rda_conv_q_[il], rda_conv_k_[il], rda_conv_v_[il],
-                    rt.d_rda_qc, rt.d_rda_kc, rt.d_rda_vc,
-                    T, cfg_.n_head, 1e-6f, rt.stream);
+                mark(ms_rda_conv, [&] {
+                    launch_ssm_conv1d_silu_qkv_l2(
+                        rt.d_rda_q, rt.d_rda_k, rt.d_rda_v,
+                        static_cast<const float *>(L.ssm_conv_q.ptr),
+                        static_cast<const float *>(L.ssm_conv_k.ptr),
+                        static_cast<const float *>(L.ssm_conv_v.ptr),
+                        rda_conv_q_[il], rda_conv_k_[il], rda_conv_v_[il],
+                        rt.d_rda_qc, rt.d_rda_kc, rt.d_rda_vc,
+                        T, n_h, 1e-6f, rt.stream);
 
-                launch_raon_rda_gate_beta_vscale(
-                    rt.d_rda_decay,
-                    static_cast<const float *>(L.ssm_dt_bias.ptr),
-                    static_cast<const float *>(L.ssm_a.ptr),
-                    rt.d_rda_beta, rt.d_rda_delta, rt.d_rda_vc,
-                    cfg_.rda_gate_lower_bound, T, cfg_.n_head, cfg_.rda_head_dim, rt.stream);
-            });
+                    launch_raon_rda_gate_beta_vscale(
+                        rt.d_rda_decay,
+                        static_cast<const float *>(L.ssm_dt_bias.ptr),
+                        static_cast<const float *>(L.ssm_a.ptr),
+                        rt.d_rda_beta, rt.d_rda_delta, rt.d_rda_vc,
+                        cfg_.rda_gate_lower_bound, T, n_h, cfg_.rda_head_dim, rt.stream);
+                });
+            }
 
             mark(ms_rda_rec, [&] {
                 launch_gated_delta_net_d128(
                     rt.d_rda_qc, rt.d_rda_kc, rt.d_rda_vc,
                     rt.d_rda_decay, rt.d_rda_beta,
                     rda_state_[il], rt.d_rda_out,
-                    T, cfg_.n_head, rda_scale, /*is_kda=*/true, rt.stream);
+                    T, n_h, rda_scale, /*is_kda=*/true, rt.stream);
             });
 
             mark(ms_rda_out, [&] {
                 launch_rms_norm_sigmoid_gate_d128(
                     rt.d_rda_out, static_cast<const float *>(L.ssm_norm.ptr), rt.d_rda_gate,
-                    T, cfg_.n_head, cfg_.rms_eps, rt.stream);
+                    T, n_h, cfg_.rms_eps, rt.stream);
                 linear_fast(L.wo, rt.d_rda_out, rt.d_sub_out);
             });
         } else {
+            const int mla_inner = n_h * cfg_.v_head_dim_mla;
             mark(ms_mla_proj, [&] {
-                if (T < 16) {
+                const bool all_quant = !is_dense_fp_dtype(L.wq_a.dtype) &&
+                                       !is_dense_fp_dtype(L.wkv_a_mqa.dtype) &&
+                                       !is_dense_fp_dtype(L.attn_gate.dtype);
+                if (T < 16 && all_quant) {
                     const DeviceTensor * ws[3] = { &L.wq_a, &L.wkv_a_mqa, &L.attn_gate };
                     float * ys[3] = { rt.d_mla_qr, rt.d_mla_kvall, rt.d_mla_gate };
                     if (!try_launch_linear_multi_sm60_h2(ws, ys, 3, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, rt.stream)) {
@@ -656,21 +731,21 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
 
             mark(ms_mla_prep, [&] {
                 launch_raon_mla_split_q(rt.d_mla_qall, rt.d_mla_qnope, rt.d_mla_qpe,
-                                        T, cfg_.n_head, qk_nope, cfg_.qk_pe_dim, rt.stream);
+                                        T, n_h, qk_nope, cfg_.qk_pe_dim, rt.stream);
                 launch_raon_mla_kv_norm_write_576(
                     rt.d_mla_kvall, static_cast<const float *>(L.attn_kv_a_norm.ptr),
                     rt.d_pos, mla_kv_cache_[il], cfg_.kv_q8_0,
                     T, cfg_.mla_latent_rms_eps, rt.stream);
                 launch_batched_head_proj_f16(L.wk_b, rt.d_mla_qnope, rt.d_mla_qabs, T, rt.stream,
                                              rt.cublas, rt.d_scratch, rt.scratch_bytes);
-                launch_mla_concat_q576(rt.d_mla_qabs, rt.d_mla_qpe, rt.d_mla_q576, T, cfg_.n_head, rt.stream);
+                launch_mla_concat_q576(rt.d_mla_qabs, rt.d_mla_qpe, rt.d_mla_q576, T, n_h, rt.stream);
             });
 
             mark(ms_mla_attn, [&] {
                 launch_mla_attn_d576_v512(
                     rt.d_mla_q576, mla_kv_cache_[il], cfg_.kv_q8_0,
                     rt.d_pos, rt.d_mla_olat, rt.d_scratch,
-                    T, cfg_.n_head, mla_scale, rt.stream,
+                    T, n_h, mla_scale, rt.stream,
                     rt.cublas, rt.scratch_bytes, kv_len_max);
             });
 
@@ -678,7 +753,7 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
                 launch_batched_head_proj_f16(L.wv_b, rt.d_mla_olat, rt.d_mla_o, T, rt.stream,
                                              rt.cublas, rt.d_scratch, rt.scratch_bytes);
                 launch_inkling2_sigmoid_gate_mul(rt.d_mla_o, rt.d_mla_gate,
-                                                 static_cast<int64_t>(T) * d_inner, rt.stream);
+                                                 static_cast<int64_t>(T) * mla_inner, rt.stream);
                 linear_fast(L.wo, rt.d_mla_o, rt.d_sub_out);
             });
         }
@@ -691,31 +766,51 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
                 L.hc_ffn_fn, rt.d_hc_mixes,
                 cfg_.n_embd, 17, T, cfg_.hc_eps, rt.stream, rt.d_scratch, rt.scratch_bytes);
             std::swap(s_cur, s_nxt);
-            launch_raon_mhc_pre_rmsnorm(s_cur, rt.d_hc_mixes,
-                                        static_cast<const float *>(L.hc_ffn_scale.ptr),
-                                        static_cast<const float *>(L.hc_ffn_base.ptr),
-                                        static_cast<const float *>(L.ffn_norm.ptr),
-                                        rt.d_hc_post, rt.d_hc_comb, rt.d_x_norm,
-                                        cfg_.n_embd, T, cfg_.hc_post_factor, cfg_.rms_eps, rt.stream);
+            if (L.uses_hc_chart) {
+                launch_raon_mhc_pre_chart_rmsnorm(s_cur, rt.d_hc_mixes,
+                                                  static_cast<const float *>(L.hc_ffn_base.ptr),
+                                                  static_cast<const float *>(L.hc_ffn_chart.ptr),
+                                                  static_cast<const float *>(L.ffn_norm.ptr),
+                                                  rt.d_hc_post, rt.d_hc_comb, rt.d_x_norm,
+                                                  cfg_.n_embd, T, cfg_.hc_post_factor, cfg_.rms_eps, rt.stream);
+            } else {
+                launch_raon_mhc_pre_rmsnorm(s_cur, rt.d_hc_mixes,
+                                            static_cast<const float *>(L.hc_ffn_scale.ptr),
+                                            static_cast<const float *>(L.hc_ffn_base.ptr),
+                                            static_cast<const float *>(L.ffn_norm.ptr),
+                                            rt.d_hc_post, rt.d_hc_comb, rt.d_x_norm,
+                                            cfg_.n_embd, T, cfg_.hc_post_factor, cfg_.rms_eps, rt.stream);
+            }
         });
 
-        // --- FFN branch: Dense SiTU-GLU (layer 0) or MoE SiTU-GLU (layers 1..24) ---
+        // --- FFN branch: Dense (SwiGLU or SiTU-GLU) or MoE SiTU-GLU ---
         if (il < cfg_.n_dense_lead) {
             mark(ms_dense, [&] {
-                if (T < 16) {
-                    const DeviceTensor * ws[2] = { &L.ffn_gate, &L.ffn_up };
-                    float * ys[2] = { rt.d_ffn_g, rt.d_ffn_u };
-                    if (!try_launch_raon_linear_multi_iq4_xs(ws, ys, 2, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, rt.stream)) {
+                if (L.uses_fused_ffn_up) {
+                    linear_fast(L.ffn_up_fused, rt.d_x_norm, rt.d_ffn_gu);
+                    launch_raon_fused_swiglu(rt.d_ffn_gu, rt.d_ffn_g, T, cfg_.n_ff_dense,
+                                             cfg_.situ_beta, cfg_.situ_linear_beta, rt.stream);
+                } else {
+                    if (T < 16) {
+                        const DeviceTensor * ws[2] = { &L.ffn_gate, &L.ffn_up };
+                        float * ys[2] = { rt.d_ffn_g, rt.d_ffn_u };
+                        if (!try_launch_raon_linear_multi_iq4_xs(ws, ys, 2, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, rt.stream)) {
+                            linear_fast(L.ffn_gate, rt.d_x_norm, rt.d_ffn_g);
+                            linear_fast(L.ffn_up,   rt.d_x_norm, rt.d_ffn_u);
+                        }
+                    } else {
                         linear_fast(L.ffn_gate, rt.d_x_norm, rt.d_ffn_g);
                         linear_fast(L.ffn_up,   rt.d_x_norm, rt.d_ffn_u);
                     }
-                } else {
-                    linear_fast(L.ffn_gate, rt.d_x_norm, rt.d_ffn_g);
-                    linear_fast(L.ffn_up,   rt.d_x_norm, rt.d_ffn_u);
+                    if (cfg_.has_situ()) {
+                        launch_raon_situ_mul(rt.d_ffn_g, rt.d_ffn_u, rt.d_ffn_g,
+                                             static_cast<int64_t>(T) * cfg_.n_ff_dense,
+                                             cfg_.situ_beta, cfg_.situ_linear_beta, rt.stream);
+                    } else {
+                        launch_silu_mul(rt.d_ffn_g, rt.d_ffn_u, rt.d_ffn_g,
+                                        static_cast<int64_t>(T) * cfg_.n_ff_dense, rt.stream);
+                    }
                 }
-                launch_raon_situ_mul(rt.d_ffn_g, rt.d_ffn_u, rt.d_ffn_g,
-                                     static_cast<int64_t>(T) * cfg_.n_ff_dense,
-                                     cfg_.situ_beta, cfg_.situ_linear_beta, rt.stream);
                 linear_fast(L.ffn_down, rt.d_ffn_g, rt.d_sub_out);
             });
         } else {
@@ -739,12 +834,12 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
             });
         }
 
-        // --- Site 2 write-back (+ optional steering, fused with next layer's hc_attn_fn mix when no hook!) ---
+        // --- Site 2 write-back (+ optional steering, fused with next layer's hc_attn_fn mix when no PLE/hook!) ---
         mark(ms_mhc, [&] {
             const float * steer_ptr = L.ffn_effort_steer.valid()
                 ? static_cast<const float *>(L.ffn_effort_steer.ptr)
                 : nullptr;
-            const bool can_fuse_next = (il + 1 < rt.layer_end) && !(hook_ && hook_->hooks_layer(il));
+            const bool can_fuse_next = (il + 1 < rt.layer_end) && !cfg_.has_ple() && !(hook_ && hook_->hooks_layer(il));
             if (can_fuse_next) {
                 launch_raon_mhc_post_steer_flat_mix(
                     rt.d_sub_out, s_cur, rt.d_hc_post, rt.d_hc_comb,
@@ -759,6 +854,19 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
             }
             std::swap(s_cur, s_nxt);
         });
+
+        // --- Per-Layer Input (PLE) Gating Block (post-MLP, added to all 4 streams!) ---
+        if (cfg_.has_ple()) {
+            const int ple_dim = cfg_.n_embd_per_layer;
+            launch_raon_ple_sum_streams(s_cur, rt.d_ple_sum, T, cfg_.n_embd, rt.stream);
+            linear_fast(L.per_layer_inp_gate, rt.d_ple_sum, rt.d_ple_gate);
+            launch_gemma4_ple_gate_gelu_mul(rt.d_ple_gate, rt.d_ple_buf,
+                                            T, cfg_.n_layers, il, ple_dim, 0, rt.stream);
+            linear_fast(L.per_layer_proj, rt.d_ple_gate, rt.d_sub_out);
+            launch_raon_ple_norm_add_all_streams(s_cur, rt.d_sub_out,
+                                                 static_cast<const float *>(L.per_layer_post_norm.ptr),
+                                                 T, cfg_.n_embd, cfg_.rms_eps, rt.stream);
+        }
 
         if (hook_ && hook_->hooks_layer(il)) {
             hook_->on_post_layer(il, rt.device, s_cur, T, cfg_.n_embd, cfg_.hc_mult, rt.stream);
@@ -800,7 +908,7 @@ void Raon1MiniModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool com
 
 void Raon1MiniModel::capture_decode_graphs() {
     invalidate_graphs();
-    if (!use_cuda_graphs_) return;
+    if (!use_cuda_graphs_ || hook_ != nullptr) return;
 
     for (size_t gi = 0; gi < runtimes_.size(); ++gi) {
         auto & rt = runtimes_[gi];
@@ -818,14 +926,14 @@ void Raon1MiniModel::capture_decode_graphs() {
 }
 
 void Raon1MiniModel::warmup_decode_graphs() {
-    if (use_cuda_graphs_ && !graphs_ready_) {
+    if (use_cuda_graphs_ && !graphs_ready_ && hook_ == nullptr) {
         capture_decode_graphs();
     }
 }
 
 void Raon1MiniModel::run_pipeline(int T, bool run_argmax, bool compute_logits, int kv_len_max, bool prefill_sync) {
     const size_t n_gpus = runtimes_.size();
-    const bool use_g1 = (T == 1 && run_argmax && compute_logits && use_cuda_graphs_ && graphs_ready_);
+    const bool use_g1 = (T == 1 && run_argmax && compute_logits && use_cuda_graphs_ && graphs_ready_ && hook_ == nullptr);
 
     for (size_t gi = 0; gi < n_gpus; ++gi) {
         auto & rt = runtimes_[gi];
@@ -836,6 +944,11 @@ void Raon1MiniModel::run_pipeline(int T, bool run_argmax, bool compute_logits, i
             cuda_ok(cudaMemcpyPeerAsync(rt.d_stream, rt.device, prev.d_stream, prev.device,
                                         static_cast<size_t>(T) * cfg_.hc_mult * cfg_.n_embd * sizeof(float),
                                         rt.stream), "raon1 pipe peer");
+            if (cfg_.has_ple()) {
+                cuda_ok(cudaMemcpyPeerAsync(rt.d_ple_buf, rt.device, prev.d_ple_buf, prev.device,
+                                            static_cast<size_t>(T) * cfg_.n_layers * cfg_.n_embd_per_layer * sizeof(float),
+                                            rt.stream), "raon1 pipe ple peer");
+            }
         }
         if (use_g1) {
             cuda_ok(cudaGraphLaunch(rt.decode_graph_t1, rt.stream), "raon1 launch g1");

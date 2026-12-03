@@ -1,4 +1,5 @@
 #include "models/qwen35_moe.h"
+#include "models/qwen35_runner.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -25,6 +26,16 @@ T * dev_alloc(int dev, size_t n) {
     T * p = nullptr;
     cuda_ok(cudaMalloc(&p, n * sizeof(T)), "qwen35 cudaMalloc");
     return p;
+}
+
+template <typename Fn>
+inline void prof_mark_cuda(bool do_prof, cudaStream_t st, double & acc, Fn && fn) {
+    if (!do_prof) { fn(); return; }
+    cudaStreamSynchronize(st);
+    const auto t0 = std::chrono::steady_clock::now();
+    fn();
+    cudaStreamSynchronize(st);
+    acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 } // namespace
@@ -83,62 +94,14 @@ void Qwen35MoeModel::load(const std::string & gguf_path,
                           const std::vector<int> & gpu_ids,
                           const std::vector<float> & split_weights,
                           int max_ctx,
-                          bool kv_q8_0,
+                          KvCacheType kv_type,
                           bool load_mtp) {
     if (gpu_ids.empty()) throw std::runtime_error("Qwen35MoeModel::load requires >= 1 GPU");
 
     const auto t0 = std::chrono::steady_clock::now();
     auto sg = ShardedGguf::open(gguf_path);
-    const std::string arch = sg.get_str("general.architecture");
-    if (arch != "qwen35moe" && arch != "qwen35") {
-        throw std::runtime_error("Expected qwen35moe or qwen35 GGUF, got: " + arch);
-    }
-    const std::string pfx = arch + ".";
-
-    cfg_.is_dense             = (arch == "qwen35");
-    cfg_.n_blocks             = static_cast<int>(sg.get_u64(pfx + "block_count", cfg_.is_dense ? 32 : 41));
-    cfg_.n_nextn              = static_cast<int>(sg.get_u64(pfx + "nextn_predict_layers", 0));
-    cfg_.n_layers             = cfg_.n_blocks - cfg_.n_nextn;
-    cfg_.n_embd               = static_cast<int>(sg.get_u64(pfx + "embedding_length", 2048));
-    cfg_.n_vocab              = static_cast<int>(sg.get_u64(pfx + "vocab_size", 0));
-    if (cfg_.n_vocab == 0) {
-        auto loc = sg.find_tensor("token_embd.weight");
-        if (loc.info) cfg_.n_vocab = static_cast<int>(loc.info->ne[1]);
-    }
-    cfg_.n_head               = static_cast<int>(sg.get_u64(pfx + "attention.head_count", 16));
-    cfg_.n_head_kv            = static_cast<int>(sg.get_u64(pfx + "attention.head_count_kv", 2));
-    cfg_.head_dim             = static_cast<int>(sg.get_u64(pfx + "attention.key_length", 256));
-    cfg_.rope_dim             = static_cast<int>(sg.get_u64(pfx + "rope.dimension_count", 64));
-    cfg_.rope_freq_base       = static_cast<float>(sg.get_f64(pfx + "rope.freq_base", 10000000.0));
-    cfg_.rms_eps              = static_cast<float>(sg.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-6));
-    cfg_.ssm_d_conv           = static_cast<int>(sg.get_u64(pfx + "ssm.conv_kernel", 4));
-    cfg_.ssm_d_state          = static_cast<int>(sg.get_u64(pfx + "ssm.state_size", 128));
-    cfg_.ssm_n_group          = static_cast<int>(sg.get_u64(pfx + "ssm.group_count", 16));
-    cfg_.ssm_dt_rank          = static_cast<int>(sg.get_u64(pfx + "ssm.time_step_rank", 32));
-    cfg_.ssm_d_inner          = static_cast<int>(sg.get_u64(pfx + "ssm.inner_size", 4096));
-    cfg_.full_attn_interval   = static_cast<int>(sg.get_u64(pfx + "full_attention_interval", 4));
-    if (cfg_.is_dense) {
-        cfg_.n_ff                 = static_cast<int>(sg.get_u64(pfx + "feed_forward_length", 12288));
-        cfg_.n_expert             = 0;
-        cfg_.n_expert_used        = 0;
-        cfg_.n_ff_exp             = 0;
-        cfg_.n_ff_shexp           = 0;
-        cfg_.expert_weights_scale = 1.0f;
-    } else {
-        cfg_.n_ff                 = 0;
-        cfg_.n_expert             = static_cast<int>(sg.get_u64(pfx + "expert_count", 256));
-        cfg_.n_expert_used        = static_cast<int>(sg.get_u64(pfx + "expert_used_count", 8));
-        cfg_.n_ff_exp             = static_cast<int>(sg.get_u64(pfx + "expert_feed_forward_length", 512));
-        cfg_.n_ff_shexp           = static_cast<int>(sg.get_u64(pfx + "expert_shared_feed_forward_length", 512));
-        cfg_.expert_weights_scale = static_cast<float>(sg.get_f64(pfx + "expert_weights_scale", 1.0));
-    }
-    cfg_.max_ctx              = max_ctx;
-    cfg_.kv_q8_0              = kv_q8_0;
-
-    cfg_.is_recr.resize(cfg_.n_layers);
-    for (int i = 0; i < cfg_.n_layers; ++i) {
-        cfg_.is_recr[i] = ((i + 1) % cfg_.full_attn_interval != 0);
-    }
+    cfg_ = parse_qwen35_config(sg, max_ctx, kv_type);
+    const std::string & arch = cfg_.arch;
 
     const std::string mtp_pfx = "blk." + std::to_string(cfg_.n_layers) + ".";
     has_mtp_ = load_mtp && cfg_.n_nextn >= 1 && (sg.find_tensor(mtp_pfx + "nextn.eh_proj.weight").info != nullptr);
@@ -186,9 +149,11 @@ void Qwen35MoeModel::load(const std::string & gguf_path,
 
     const int conv_dim = 2 * cfg_.ssm_n_group * cfg_.ssm_d_state + cfg_.ssm_d_inner; // 8192
     const int d_kv     = cfg_.n_head_kv * cfg_.head_dim;                             // 512
-    const size_t kv_bytes = kv_q8_0
+    const size_t kv_bytes = (cfg_.kv_type == KvCacheType::Q8_0)
         ? static_cast<size_t>(cfg_.max_ctx) * (d_kv / 32) * sizeof(BlockQ8_0)
-        : static_cast<size_t>(cfg_.max_ctx) * d_kv * sizeof(uint16_t);
+        : (cfg_.kv_type == KvCacheType::Q4_0)
+            ? static_cast<size_t>(cfg_.max_ctx) * (d_kv / 32) * sizeof(BlockQ4_0)
+            : static_cast<size_t>(cfg_.max_ctx) * d_kv * sizeof(uint16_t);
 
     // Parallel multi-GPU weight upload
     std::vector<std::thread> load_threads;
@@ -374,7 +339,7 @@ void Qwen35MoeModel::load(const std::string & gguf_path,
         std::printf(" GPU%d[%d..%d](%.2f GiB)", rt.device, rt.layer_start, rt.layer_end - 1,
                     pool_.bytes_on_device(rt.device) / (1024.0 * 1024.0 * 1024.0));
     }
-    std::printf(" | ctx=%d (KV=%s)\n", cfg_.max_ctx, kv_q8_0 ? "Q8_0" : "F16");
+    std::printf(" | ctx=%d (KV=%s)\n", cfg_.max_ctx, kv_cache_type_name(cfg_.kv_type));
 }
 
 void Qwen35MoeModel::reset_state() {
@@ -443,8 +408,6 @@ void Qwen35MoeModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool sav
     const int H        = cfg_.n_embd;
     const int d_q      = cfg_.n_head * cfg_.head_dim;
     const int conv_dim = 2 * cfg_.ssm_n_group * cfg_.ssm_d_state + cfg_.ssm_d_inner;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
-    const float gdn_scale  = 1.0f / std::sqrt(static_cast<float>(cfg_.ssm_d_state));
 
     const bool do_prof = (!use_cuda_graphs_ && std::getenv("ROOKERY_PROFILE") != nullptr);
     double ms_gdn_proj = 0, ms_gdn_core = 0, ms_gdn_out = 0;
@@ -463,183 +426,217 @@ void Qwen35MoeModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool sav
         launch_embedding_lookup(tok_embd_, rt.d_tokens, rt.d_cur, H, 1, T, st);
     }
 
-    for (int il = rt.layer_start; il < rt.layer_end; ++il) {
-        const auto & L = layers_[il];
+    struct CudaOps {
+        Qwen35MoeModel & self;
+        DevRuntime &     rt;
+        cudaStream_t     st;
+        int              sm;
+        int              H;
+        int              d_q;
+        int              conv_dim;
+        bool             save_gdn_snap;
+        int              kv_len_max;
+        bool             do_prof;
+        double &         ms_gdn_proj;
+        double &         ms_gdn_core;
+        double &         ms_gdn_out;
+        double &         ms_gqa_qkv;
+        double &         ms_gqa_attn;
+        double &         ms_gqa_out;
+        double &         ms_ffn;
 
-        // 1. Pre-attention RMSNorm
-        launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_x_norm, H, T, cfg_.rms_eps, st);
+        void attn_rmsnorm(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_x_norm, H, T_cur, self.cfg_.rms_eps, st);
+        }
 
-        if (L.is_recr) {
-            // 2A. Gated Delta Net linear attention
-            prof_mark(ms_gdn_proj, [&]() {
-                if (T < 16 && sm == 60 && L.wqkv.dtype == DType::Q8_0 && L.wqkv.is_soa &&
+        void gdn_branch(int il, int T_cur, float gdn_scale) const {
+            const auto & L = self.layers_[il];
+            prof_mark_cuda(do_prof, st, ms_gdn_proj, [&]() {
+                if (T_cur < 16 && sm == 60 && L.wqkv.dtype == DType::Q8_0 && L.wqkv.is_soa &&
                     L.wqkv_gate.dtype == DType::Q8_0 && L.wqkv_gate.is_soa) {
-                    launch_q8_0_prep_x_sm60_h2(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.wqkv,      rt.d_scratch, rt.d_qkv_raw, T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.wqkv_gate, rt.d_scratch, rt.d_z,       T, st);
+                    launch_q8_0_prep_x_sm60_h2(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.wqkv,      rt.d_scratch, rt.d_qkv_raw, T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.wqkv_gate, rt.d_scratch, rt.d_z,       T_cur, st);
                     const bool a_q8 = (L.ssm_alpha.dtype == DType::Q8_0 && L.ssm_alpha.is_soa);
                     const bool b_q8 = (L.ssm_beta.dtype  == DType::Q8_0 && L.ssm_beta.is_soa);
-                    if (a_q8) launch_linear_q8_0_sm60_h2_prepped(L.ssm_alpha, rt.d_scratch, rt.d_alpha, T, st);
-                    if (b_q8) launch_linear_q8_0_sm60_h2_prepped(L.ssm_beta,  rt.d_scratch, rt.d_beta,  T, st);
-                    if (!a_q8) launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T, rt.d_scratch, rt.scratch_bytes, st);
-                    if (!b_q8) launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,  T, rt.d_scratch, rt.scratch_bytes, st);
-                } else if (T < 16 && sm == 60 && is_kquant_dtype(L.wqkv.dtype) && is_kquant_dtype(L.wqkv_gate.dtype)) {
+                    if (a_q8) launch_linear_q8_0_sm60_h2_prepped(L.ssm_alpha, rt.d_scratch, rt.d_alpha, T_cur, st);
+                    if (b_q8) launch_linear_q8_0_sm60_h2_prepped(L.ssm_beta,  rt.d_scratch, rt.d_beta,  T_cur, st);
+                    if (!a_q8) launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    if (!b_q8) launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,  T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                } else if (T_cur < 16 && sm == 60 && is_kquant_dtype(L.wqkv.dtype) && is_kquant_dtype(L.wqkv_gate.dtype)) {
                     const bool b_kq = is_kquant_dtype(L.ssm_beta.dtype);
                     const DeviceTensor * ws[3] = {&L.wqkv, &L.wqkv_gate, &L.ssm_beta};
                     float * ys[3] = {rt.d_qkv_raw, rt.d_z, rt.d_beta};
                     const int n_m = b_kq ? 3 : 2;
-                    if (!try_launch_linear_multi_sm60_h2(ws, ys, n_m, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, st)) {
-                        launch_linear(rt.cublas, L.wqkv,      rt.d_x_norm, rt.d_qkv_raw, T, rt.d_scratch, rt.scratch_bytes, st);
-                        launch_linear(rt.cublas, L.wqkv_gate, rt.d_x_norm, rt.d_z,       T, rt.d_scratch, rt.scratch_bytes, st);
-                        if (b_kq) launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_beta, T, rt.d_scratch, rt.scratch_bytes, st);
+                    if (!try_launch_linear_multi_sm60_h2(ws, ys, n_m, rt.d_x_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
+                        launch_linear(rt.cublas, L.wqkv,      rt.d_x_norm, rt.d_qkv_raw, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        launch_linear(rt.cublas, L.wqkv_gate, rt.d_x_norm, rt.d_z,       T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        if (b_kq) launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_beta, T_cur, rt.d_scratch, rt.scratch_bytes, st);
                     }
-                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T, rt.d_scratch, rt.scratch_bytes, st);
-                    if (!b_kq) launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_beta, T, rt.d_scratch, rt.scratch_bytes, st);
-                } else if (T < 16 && sm != 60 && L.wqkv.dtype == DType::Q8_0 && L.wqkv_gate.dtype == DType::Q8_0) {
-                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    launch_linear_q8_0_prequant(L.wqkv,      rt.d_scratch, rt.d_qkv_raw, T, st);
-                    launch_linear_q8_0_prequant(L.wqkv_gate, rt.d_scratch, rt.d_z,       T, st);
+                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    if (!b_kq) launch_linear(rt.cublas, L.ssm_beta, rt.d_x_norm, rt.d_beta, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                } else if (T_cur < 16 && sm != 60 && L.wqkv.dtype == DType::Q8_0 && L.wqkv_gate.dtype == DType::Q8_0) {
+                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    launch_linear_q8_0_prequant(L.wqkv,      rt.d_scratch, rt.d_qkv_raw, T_cur, st);
+                    launch_linear_q8_0_prequant(L.wqkv_gate, rt.d_scratch, rt.d_z,       T_cur, st);
                     const bool a_q8 = (L.ssm_alpha.dtype == DType::Q8_0);
                     const bool b_q8 = (L.ssm_beta.dtype  == DType::Q8_0);
-                    if (a_q8) launch_linear_q8_0_prequant(L.ssm_alpha, rt.d_scratch, rt.d_alpha, T, st);
-                    if (b_q8) launch_linear_q8_0_prequant(L.ssm_beta,  rt.d_scratch, rt.d_beta,  T, st);
-                    if (!a_q8) launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T, rt.d_scratch, rt.scratch_bytes, st);
-                    if (!b_q8) launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,  T, rt.d_scratch, rt.scratch_bytes, st);
-                } else if (T < 16 && sm != 60 && is_kquant_dtype(L.wqkv.dtype) && is_kquant_dtype(L.wqkv_gate.dtype)) {
-                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T, st);
+                    if (a_q8) launch_linear_q8_0_prequant(L.ssm_alpha, rt.d_scratch, rt.d_alpha, T_cur, st);
+                    if (b_q8) launch_linear_q8_0_prequant(L.ssm_beta,  rt.d_scratch, rt.d_beta,  T_cur, st);
+                    if (!a_q8) launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    if (!b_q8) launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,  T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                } else if (T_cur < 16 && sm != 60 && is_kquant_dtype(L.wqkv.dtype) && is_kquant_dtype(L.wqkv_gate.dtype)) {
+                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
                     const DeviceTensor * ws[2] = {&L.wqkv, &L.wqkv_gate};
                     float * ys[2] = {rt.d_qkv_raw, rt.d_z};
-                    launch_linear_multi_prequant(ws, ys, 2, rt.d_scratch, T, st);
-                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,  T, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear_multi_prequant(ws, ys, 2, rt.d_scratch, T_cur, st);
+                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,  T_cur, rt.d_scratch, rt.scratch_bytes, st);
                 } else {
-                    launch_linear(rt.cublas, L.wqkv,      rt.d_x_norm, rt.d_qkv_raw, T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.wqkv_gate, rt.d_x_norm, rt.d_z,       T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha,   T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,    T, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.wqkv,      rt.d_x_norm, rt.d_qkv_raw, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.wqkv_gate, rt.d_x_norm, rt.d_z,       T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha,   T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,    T_cur, rt.d_scratch, rt.scratch_bytes, st);
                 }
             });
-
-            prof_mark(ms_gdn_core, [&]() {
+            prof_mark_cuda(do_prof, st, ms_gdn_core, [&]() {
                 launch_qwen_gdn_gate_and_beta(rt.d_alpha, static_cast<const float *>(L.ssm_dt.ptr),
                                               static_cast<const float *>(L.ssm_a.ptr), rt.d_beta,
-                                              T, cfg_.ssm_dt_rank, st);
+                                              T_cur, self.cfg_.ssm_dt_rank, st);
                 launch_ssm_conv1d_silu(rt.d_qkv_raw, static_cast<const float *>(L.ssm_conv1d.ptr),
-                                       gdn_conv_[il], rt.d_qkv_conv, T, conv_dim, st,
-                                       save_gdn_snap ? gdn_conv_snap_[il] : nullptr);
+                                       self.gdn_conv_[il], rt.d_qkv_conv, T_cur, conv_dim, st,
+                                       save_gdn_snap ? self.gdn_conv_snap_[il] : nullptr);
                 launch_qwen_gdn_packed_d128(rt.d_qkv_conv, rt.d_alpha, rt.d_beta,
-                                            gdn_state_[il], rt.d_gdn_out,
-                                            T, cfg_.ssm_n_group, cfg_.ssm_dt_rank, cfg_.rms_eps, gdn_scale, st,
-                                            save_gdn_snap ? gdn_state_snap_[il] : nullptr);
+                                            self.gdn_state_[il], rt.d_gdn_out,
+                                            T_cur, self.cfg_.ssm_n_group, self.cfg_.ssm_dt_rank, self.cfg_.rms_eps, gdn_scale, st,
+                                            save_gdn_snap ? self.gdn_state_snap_[il] : nullptr);
                 launch_rms_norm_silu_gate_d128(rt.d_gdn_out, static_cast<const float *>(L.ssm_norm.ptr),
-                                               rt.d_z, T, cfg_.ssm_dt_rank, cfg_.rms_eps, st);
+                                               rt.d_z, T_cur, self.cfg_.ssm_dt_rank, self.cfg_.rms_eps, st);
             });
-            prof_mark(ms_gdn_out, [&]() {
-                launch_linear(rt.cublas, L.ssm_out, rt.d_gdn_out, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, st);
-            });
-        } else {
-            // 2B. Full GQA attention (head_dim=256, partial NeoX RoPE=64, gated output)
-            prof_mark(ms_gqa_qkv, [&]() {
-                if (T < 16 && sm == 60 && L.wq.dtype == DType::Q8_0 && L.wq.is_soa &&
-                    L.wk.dtype == DType::Q8_0 && L.wk.is_soa && L.wv.dtype == DType::Q8_0 && L.wv.is_soa) {
-                    launch_q8_0_prep_x_sm60_h2(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.wq, rt.d_scratch, rt.d_q_full, T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.wk, rt.d_scratch, rt.d_k,      T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.wv, rt.d_scratch, rt.d_v,      T, st);
-                } else if (T < 16 && sm == 60 && is_kquant_dtype(L.wq.dtype) && is_kquant_dtype(L.wk.dtype) && is_kquant_dtype(L.wv.dtype)) {
-                    const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
-                    float * ys[3] = {rt.d_q_full, rt.d_k, rt.d_v};
-                    if (!try_launch_linear_multi_sm60_h2(ws, ys, 3, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, st)) {
-                        launch_linear(rt.cublas, L.wq, rt.d_x_norm, rt.d_q_full, T, rt.d_scratch, rt.scratch_bytes, st);
-                        launch_linear(rt.cublas, L.wk, rt.d_x_norm, rt.d_k,      T, rt.d_scratch, rt.scratch_bytes, st);
-                        launch_linear(rt.cublas, L.wv, rt.d_x_norm, rt.d_v,      T, rt.d_scratch, rt.scratch_bytes, st);
-                    }
-                } else if (T < 16 && sm != 60 && L.wq.dtype == DType::Q8_0 && L.wk.dtype == DType::Q8_0 && L.wv.dtype == DType::Q8_0) {
-                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    launch_linear_q8_0_prequant(L.wq, rt.d_scratch, rt.d_q_full, T, st);
-                    launch_linear_q8_0_prequant(L.wk, rt.d_scratch, rt.d_k,      T, st);
-                    launch_linear_q8_0_prequant(L.wv, rt.d_scratch, rt.d_v,      T, st);
-                } else if (T < 16 && sm != 60 && is_kquant_dtype(L.wq.dtype) && is_kquant_dtype(L.wk.dtype) && is_kquant_dtype(L.wv.dtype)) {
-                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
-                    float * ys[3] = {rt.d_q_full, rt.d_k, rt.d_v};
-                    launch_linear_multi_prequant(ws, ys, 3, rt.d_scratch, T, st);
-                } else {
-                    launch_linear(rt.cublas, L.wq, rt.d_x_norm, rt.d_q_full, T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.wk, rt.d_x_norm, rt.d_k,      T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.wv, rt.d_x_norm, rt.d_v,      T, rt.d_scratch, rt.scratch_bytes, st);
-                }
-            });
-            prof_mark(ms_gqa_attn, [&]() {
-                launch_qwen_qgate_split_norm_rope_d256(rt.d_q_full, static_cast<const float *>(L.attn_q_norm.ptr),
-                                                       rt.d_pos, rt.d_q, rt.d_gate,
-                                                       T, cfg_.n_head, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-                launch_qwen_k_norm_rope_d256(rt.d_k, static_cast<const float *>(L.attn_k_norm.ptr),
-                                             rt.d_pos, T, cfg_.n_head_kv, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-                launch_gqa_kv_write_d256(rt.d_k, rt.d_v, k_cache_[il], v_cache_[il], cfg_.kv_q8_0,
-                                         rt.d_pos, T, cfg_.n_head_kv, st);
-                launch_gqa_attn_d256(rt.d_q, k_cache_[il], v_cache_[il], cfg_.kv_q8_0,
-                                     rt.d_pos, rt.d_attn_out, rt.d_scratch, rt.scratch_bytes,
-                                     T, cfg_.n_head, cfg_.n_head_kv, attn_scale, rt.cublas, kv_len_max, st);
-                launch_inkling2_sigmoid_gate_mul(rt.d_attn_out, rt.d_gate, static_cast<int64_t>(T) * d_q, st);
-            });
-            prof_mark(ms_gqa_out, [&]() {
-                launch_linear(rt.cublas, L.wo, rt.d_attn_out, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, st);
+            prof_mark_cuda(do_prof, st, ms_gdn_out, [&]() {
+                launch_linear(rt.cublas, L.ssm_out, rt.d_gdn_out, rt.d_sub_out, T_cur, rt.d_scratch, rt.scratch_bytes, st);
             });
         }
 
-        // 3. Fused Attention residual + Post-attention RMSNorm
-        launch_add_rmsnorm(rt.d_cur, rt.d_sub_out, static_cast<const float *>(L.post_attn_norm.ptr),
-                           rt.d_x_norm, H, T, cfg_.rms_eps, st);
-
-        // 4. Dense SwiGLU FFN (qwen35) or MoE FFN (qwen35moe) + Residual
-        prof_mark(ms_ffn, [&]() {
-            if (cfg_.is_dense) {
-                if (T < 16 && sm == 60 && L.ffn_gate.dtype == DType::Q8_0 && L.ffn_gate.is_soa &&
-                    L.ffn_up.dtype == DType::Q8_0 && L.ffn_up.is_soa) {
-                    launch_q8_0_prep_x_sm60_h2(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.ffn_gate, rt.d_scratch, rt.d_ff_gate, T, st);
-                    launch_linear_q8_0_sm60_h2_prepped(L.ffn_up,   rt.d_scratch, rt.d_ff_up,   T, st);
-                } else if (T < 16 && sm == 60 && is_kquant_dtype(L.ffn_gate.dtype) && is_kquant_dtype(L.ffn_up.dtype)) {
-                    const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
-                    float * ys[2] = {rt.d_ff_gate, rt.d_ff_up};
-                    if (!try_launch_linear_multi_sm60_h2(ws, ys, 2, rt.d_x_norm, T, rt.d_scratch, rt.scratch_bytes, st)) {
-                        launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T, rt.d_scratch, rt.scratch_bytes, st);
-                        launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T, rt.d_scratch, rt.scratch_bytes, st);
+        void gqa_branch(int il, int T_cur, float attn_scale) const {
+            const auto & L = self.layers_[il];
+            prof_mark_cuda(do_prof, st, ms_gqa_qkv, [&]() {
+                if (T_cur < 16 && sm == 60 && L.wq.dtype == DType::Q8_0 && L.wq.is_soa &&
+                    L.wk.dtype == DType::Q8_0 && L.wk.is_soa && L.wv.dtype == DType::Q8_0 && L.wv.is_soa) {
+                    launch_q8_0_prep_x_sm60_h2(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.wq, rt.d_scratch, rt.d_q_full, T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.wk, rt.d_scratch, rt.d_k,      T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.wv, rt.d_scratch, rt.d_v,      T_cur, st);
+                } else if (T_cur < 16 && sm == 60 && is_kquant_dtype(L.wq.dtype) && is_kquant_dtype(L.wk.dtype) && is_kquant_dtype(L.wv.dtype)) {
+                    const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
+                    float * ys[3] = {rt.d_q_full, rt.d_k, rt.d_v};
+                    if (!try_launch_linear_multi_sm60_h2(ws, ys, 3, rt.d_x_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
+                        launch_linear(rt.cublas, L.wq, rt.d_x_norm, rt.d_q_full, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        launch_linear(rt.cublas, L.wk, rt.d_x_norm, rt.d_k,      T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        launch_linear(rt.cublas, L.wv, rt.d_x_norm, rt.d_v,      T_cur, rt.d_scratch, rt.scratch_bytes, st);
                     }
-                } else if (T < 16 && sm != 60 && L.ffn_gate.dtype == DType::Q8_0 && L.ffn_up.dtype == DType::Q8_0) {
-                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T, st);
-                    launch_linear_q8_0_prequant(L.ffn_gate, rt.d_scratch, rt.d_ff_gate, T, st);
-                    launch_linear_q8_0_prequant(L.ffn_up,   rt.d_scratch, rt.d_ff_up,   T, st);
-                } else if (T < 16 && sm != 60 && is_kquant_dtype(L.ffn_gate.dtype) && is_kquant_dtype(L.ffn_up.dtype)) {
-                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T, st);
+                } else if (T_cur < 16 && sm != 60 && L.wq.dtype == DType::Q8_0 && L.wk.dtype == DType::Q8_0 && L.wv.dtype == DType::Q8_0) {
+                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    launch_linear_q8_0_prequant(L.wq, rt.d_scratch, rt.d_q_full, T_cur, st);
+                    launch_linear_q8_0_prequant(L.wk, rt.d_scratch, rt.d_k,      T_cur, st);
+                    launch_linear_q8_0_prequant(L.wv, rt.d_scratch, rt.d_v,      T_cur, st);
+                } else if (T_cur < 16 && sm != 60 && is_kquant_dtype(L.wq.dtype) && is_kquant_dtype(L.wk.dtype) && is_kquant_dtype(L.wv.dtype)) {
+                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
+                    float * ys[3] = {rt.d_q_full, rt.d_k, rt.d_v};
+                    launch_linear_multi_prequant(ws, ys, 3, rt.d_scratch, T_cur, st);
+                } else {
+                    launch_linear(rt.cublas, L.wq, rt.d_x_norm, rt.d_q_full, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.wk, rt.d_x_norm, rt.d_k,      T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.wv, rt.d_x_norm, rt.d_v,      T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                }
+            });
+            prof_mark_cuda(do_prof, st, ms_gqa_attn, [&]() {
+                launch_qwen_qgate_split_norm_rope_d256(rt.d_q_full, static_cast<const float *>(L.attn_q_norm.ptr),
+                                                       rt.d_pos, rt.d_q, rt.d_gate,
+                                                       T_cur, self.cfg_.n_head, self.cfg_.rope_dim, self.cfg_.rms_eps, self.cfg_.rope_freq_base, st);
+                launch_qwen_k_norm_rope_d256(rt.d_k, static_cast<const float *>(L.attn_k_norm.ptr),
+                                             rt.d_pos, T_cur, self.cfg_.n_head_kv, self.cfg_.rope_dim, self.cfg_.rms_eps, self.cfg_.rope_freq_base, st);
+                launch_gqa_kv_write_d256(rt.d_k, rt.d_v, self.k_cache_[il], self.v_cache_[il], self.cfg_.kv_type,
+                                         rt.d_pos, T_cur, self.cfg_.n_head_kv, st);
+                launch_gqa_attn_d256(rt.d_q, self.k_cache_[il], self.v_cache_[il], self.cfg_.kv_type,
+                                     rt.d_pos, rt.d_attn_out, rt.d_scratch, rt.scratch_bytes,
+                                     T_cur, self.cfg_.n_head, self.cfg_.n_head_kv, attn_scale, rt.cublas, kv_len_max, st);
+                launch_inkling2_sigmoid_gate_mul(rt.d_attn_out, rt.d_gate, static_cast<int64_t>(T_cur) * d_q, st);
+            });
+            prof_mark_cuda(do_prof, st, ms_gqa_out, [&]() {
+                launch_linear(rt.cublas, L.wo, rt.d_attn_out, rt.d_sub_out, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            });
+        }
+
+        void add_rmsnorm_post_attn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            launch_add_rmsnorm(rt.d_cur, rt.d_sub_out, static_cast<const float *>(L.post_attn_norm.ptr),
+                               rt.d_x_norm, H, T_cur, self.cfg_.rms_eps, st);
+        }
+
+        void dense_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            prof_mark_cuda(do_prof, st, ms_ffn, [&]() {
+                if (T_cur < 16 && sm == 60 && L.ffn_gate.dtype == DType::Q8_0 && L.ffn_gate.is_soa &&
+                    L.ffn_up.dtype == DType::Q8_0 && L.ffn_up.is_soa) {
+                    launch_q8_0_prep_x_sm60_h2(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.ffn_gate, rt.d_scratch, rt.d_ff_gate, T_cur, st);
+                    launch_linear_q8_0_sm60_h2_prepped(L.ffn_up,   rt.d_scratch, rt.d_ff_up,   T_cur, st);
+                } else if (T_cur < 16 && sm == 60 && is_kquant_dtype(L.ffn_gate.dtype) && is_kquant_dtype(L.ffn_up.dtype)) {
                     const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
                     float * ys[2] = {rt.d_ff_gate, rt.d_ff_up};
-                    launch_linear_multi_prequant(ws, ys, 2, rt.d_scratch, T, st);
+                    if (!try_launch_linear_multi_sm60_h2(ws, ys, 2, rt.d_x_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
+                        launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    }
+                } else if (T_cur < 16 && sm != 60 && L.ffn_gate.dtype == DType::Q8_0 && L.ffn_up.dtype == DType::Q8_0) {
+                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    launch_linear_q8_0_prequant(L.ffn_gate, rt.d_scratch, rt.d_ff_gate, T_cur, st);
+                    launch_linear_q8_0_prequant(L.ffn_up,   rt.d_scratch, rt.d_ff_up,   T_cur, st);
+                } else if (T_cur < 16 && sm != 60 && is_kquant_dtype(L.ffn_gate.dtype) && is_kquant_dtype(L.ffn_up.dtype)) {
+                    launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, H, T_cur, st);
+                    const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
+                    float * ys[2] = {rt.d_ff_gate, rt.d_ff_up};
+                    launch_linear_multi_prequant(ws, ys, 2, rt.d_scratch, T_cur, st);
                 } else {
-                    launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T, rt.d_scratch, rt.scratch_bytes, st);
-                    launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T_cur, rt.d_scratch, rt.scratch_bytes, st);
                 }
-                launch_silu_mul(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T) * cfg_.n_ff, st);
-                launch_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, st);
-            } else {
-                launch_linear(rt.cublas, L.ffn_gate_inp,       rt.d_x_norm, rt.d_router,     T, rt.d_scratch, rt.scratch_bytes, st);
-                launch_linear(rt.cublas, L.ffn_gate_inp_shexp, rt.d_x_norm, rt.d_shexp_gate, T, rt.d_scratch, rt.scratch_bytes, st);
+                launch_silu_mul(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T_cur) * self.cfg_.n_ff, st);
+                launch_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub_out, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            });
+        }
+
+        void moe_ffn(int il, int T_cur) const {
+            const auto & L = self.layers_[il];
+            prof_mark_cuda(do_prof, st, ms_ffn, [&]() {
+                launch_linear(rt.cublas, L.ffn_gate_inp,       rt.d_x_norm, rt.d_router,     T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                launch_linear(rt.cublas, L.ffn_gate_inp_shexp, rt.d_x_norm, rt.d_shexp_gate, T_cur, rt.d_scratch, rt.scratch_bytes, st);
                 launch_moe_route_softmax(rt.d_router, rt.d_top_ids, rt.d_top_w,
-                                         T, cfg_.n_expert, cfg_.n_expert_used, true, cfg_.expert_weights_scale, st);
+                                         T_cur, self.cfg_.n_expert, self.cfg_.n_expert_used, true, self.cfg_.expert_weights_scale, st);
                 launch_qwen_moe_ffn_gated_shared(rt.cublas,
                                                  L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
                                                  L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
                                                  rt.d_x_norm, rt.d_top_ids, rt.d_top_w, rt.d_shexp_gate,
                                                  rt.d_sub_out, rt.d_scratch, rt.scratch_bytes,
-                                                 T, cfg_.n_expert_used, st);
-            }
-        });
-        launch_add_inplace(rt.d_cur, rt.d_sub_out, static_cast<int64_t>(T) * H, st);
-        if (hook_ != nullptr && hook_->hooks_layer(il)) {
-            hook_->on_post_layer(il, rt.device, rt.d_cur, T, H, 1, st);
+                                                 T_cur, self.cfg_.n_expert_used, st);
+            });
         }
-    }
+
+        void add_residual(int /*il*/, int T_cur) const {
+            launch_add_inplace(rt.d_cur, rt.d_sub_out, static_cast<int64_t>(T_cur) * H, st);
+        }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) const {
+            hook->on_post_layer(il, rt.device, rt.d_cur, T_cur, H, 1, st);
+        }
+    };
+
+    CudaOps ops{*this, rt, st, sm, H, d_q, conv_dim, save_gdn_snap, kv_len_max, do_prof,
+                ms_gdn_proj, ms_gdn_core, ms_gdn_out, ms_gqa_qkv, ms_gqa_attn, ms_gqa_out, ms_ffn};
+    run_qwen35_layers(ops, cfg_, hook_, rt.layer_start, rt.layer_end, T);
 
     // 5. Final RMSNorm -> save h_nextn (post-norm!) -> LM head
     if (gi + 1 == runtimes_.size() && (compute_logits || has_mtp_)) {
@@ -706,9 +703,9 @@ void Qwen35MoeModel::run_mtp_layer(int T, bool run_argmax, int kv_len_max) {
                                            T, cfg_.n_head, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
     launch_qwen_k_norm_rope_d256(rt.d_k, static_cast<const float *>(mtp_.attn_k_norm.ptr),
                                  rt.d_mtp_pos, T, cfg_.n_head_kv, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-    launch_gqa_kv_write_d256(rt.d_k, rt.d_v, mtp_k_cache_, mtp_v_cache_, cfg_.kv_q8_0,
+    launch_gqa_kv_write_d256(rt.d_k, rt.d_v, mtp_k_cache_, mtp_v_cache_, cfg_.kv_type,
                              rt.d_mtp_pos, T, cfg_.n_head_kv, st);
-    launch_gqa_attn_d256(rt.d_q, mtp_k_cache_, mtp_v_cache_, cfg_.kv_q8_0,
+    launch_gqa_attn_d256(rt.d_q, mtp_k_cache_, mtp_v_cache_, cfg_.kv_type,
                          rt.d_mtp_pos, rt.d_attn_out, rt.d_scratch, rt.scratch_bytes,
                          T, cfg_.n_head, cfg_.n_head_kv, attn_scale, rt.cublas, kv_len_max, st);
     launch_inkling2_sigmoid_gate_mul(rt.d_attn_out, rt.d_gate, static_cast<int64_t>(T) * d_q, st);
@@ -773,7 +770,7 @@ void Qwen35MoeModel::embed_tokens_to_last_dev(const int32_t * h_tokens, int T) {
 
 void Qwen35MoeModel::capture_decode_graphs() {
     invalidate_graphs();
-    if (!use_cuda_graphs_) return;
+    if (!use_cuda_graphs_ || hook_ != nullptr) return;
     for (size_t gi = 0; gi < runtimes_.size(); ++gi) {
         auto & rt = runtimes_[gi];
         cuda_ok(cudaSetDevice(rt.device), "qwen35 cap setDevice");

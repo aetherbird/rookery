@@ -244,18 +244,18 @@ __global__ void hc_sinkhorn_pre_rmsnorm_kernel(
         {
             float csum = c + __shfl_xor_sync(0xffffffffu, c, 4);
             csum += __shfl_xor_sync(0xffffffffu, csum, 8);
-            c /= (csum + hc_eps);
+            c = __fdividef(c, csum + hc_eps);
         }
 
         // 3. Remaining (sinkhorn_iters - 1) alternating norm_rows & norm_cols
         for (int iter = 1; iter < sinkhorn_iters; ++iter) {
             float rs = c + __shfl_xor_sync(0xffffffffu, c, 1);
             rs += __shfl_xor_sync(0xffffffffu, rs, 2);
-            c /= (rs + hc_eps);
+            c = __fdividef(c, rs + hc_eps);
 
             float cs = c + __shfl_xor_sync(0xffffffffu, c, 4);
             cs += __shfl_xor_sync(0xffffffffu, cs, 8);
-            c /= (cs + hc_eps);
+            c = __fdividef(c, cs + hc_eps);
         }
 
         if (lane < 16) {
@@ -387,119 +387,207 @@ __global__ void hc_post_kernel(
     reinterpret_cast<float4 *>(out + (static_cast<size_t>(t) * 4 + 3) * n_embd)[i] = mix4(p[3], c[3], c[7], c[11], c[15]);
 }
 
-// Fused hc_post + next sub-block hc_flat_rmsnorm_mix_bf16 (eliminates hc_post launch + 32KB DRAM roundtrip!)
-// Grid: (n_out=24, T), Block: 256 threads.
-// Block 0 writes `out[t, 0..3, :]`; ALL 24 blocks compute `out` in registers and dot with `hc_fn[row]`!
-__global__ void hc_post_flat_rmsnorm_mix_bf16_kernel(
+template <bool IS_F16>
+__device__ __forceinline__ float dot_h16_4(const float4 & v, const uint2 & wp) {
+    if constexpr (IS_F16) {
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.y));
+        return f01.x * v.x + f01.y * v.y + f23.x * v.z + f23.y * v.w;
+    } else {
+        return __uint_as_float((wp.x & 0xffffu) << 16) * v.x
+             + __uint_as_float(wp.x & 0xffff0000u)     * v.y
+             + __uint_as_float((wp.y & 0xffffu) << 16) * v.z
+             + __uint_as_float(wp.y & 0xffff0000u)     * v.w;
+    }
+}
+
+// Fused hc_post + next sub-block hc_flat_rmsnorm_mix (BF16 or F16, T=1 or T=2 weight-reusing!)
+// Grid: (n_out=24, T_blocks), Block: 256 threads.
+// When T2=true, reads hc_fn ONCE for BOTH tokens t=0 and t=1 (halves hc_fn DRAM traffic on MTP T=2!).
+template <bool IS_F16, bool T2>
+__global__ void hc_post_flat_rmsnorm_mix_h16_kernel(
     const float *    __restrict__ sub,      // [T, n_embd]
     const float *    __restrict__ residual, // [T, 4, n_embd]
     const float *    __restrict__ post,     // [T, 4]
     const float *    __restrict__ comb,     // [T, 16]
     float *          __restrict__ out,      // [T, 4, n_embd]
-    const uint16_t * __restrict__ hc_fn,    // [n_out, 4 * n_embd] BF16
+    const uint16_t * __restrict__ hc_fn,    // [n_out, 4 * n_embd] BF16 or F16
     float *          __restrict__ mixes,    // [T, n_out]
     int n_embd, int n_out, float rms_eps) {
 
     const int row = blockIdx.x;
-    const int t   = blockIdx.y;
+    const int t0  = T2 ? 0 : blockIdx.y;
     if (row >= n_out) return;
 
     const int n4     = n_embd >> 2;
     const int hc_dim = n_embd * 4;
-    const float * p  = post + t * 4;
-    const float * c  = comb + t * 16;
+    const float * pA = post + t0 * 4;
+    const float * cA = comb + t0 * 16;
 
-    const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
-    const float c00 = c[0], c01 = c[4], c02 = c[8],  c03 = c[12];
-    const float c10 = c[1], c11 = c[5], c12 = c[9],  c13 = c[13];
-    const float c20 = c[2], c21 = c[6], c22 = c[10], c23 = c[14];
-    const float c30 = c[3], c31 = c[7], c32 = c[11], c33 = c[15];
+    const float p0 = pA[0], p1 = pA[1], p2 = pA[2], p3 = pA[3];
+    const float c00 = cA[0], c01 = cA[4], c02 = cA[8],  c03 = cA[12];
+    const float c10 = cA[1], c11 = cA[5], c12 = cA[9],  c13 = cA[13];
+    const float c20 = cA[2], c21 = cA[6], c22 = cA[10], c23 = cA[14];
+    const float c30 = cA[3], c31 = cA[7], c32 = cA[11], c33 = cA[15];
 
-    const float4 * s_ptr = reinterpret_cast<const float4 *>(sub + static_cast<size_t>(t) * n_embd);
-    const float4 * r0 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t) * 4 + 0) * n_embd);
-    const float4 * r1 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t) * 4 + 1) * n_embd);
-    const float4 * r2 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t) * 4 + 2) * n_embd);
-    const float4 * r3 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t) * 4 + 3) * n_embd);
+    const float4 * s_ptr = reinterpret_cast<const float4 *>(sub + static_cast<size_t>(t0) * n_embd);
+    const float4 * r0 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t0) * 4 + 0) * n_embd);
+    const float4 * r1 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t0) * 4 + 1) * n_embd);
+    const float4 * r2 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t0) * 4 + 2) * n_embd);
+    const float4 * r3 = reinterpret_cast<const float4 *>(residual + (static_cast<size_t>(t0) * 4 + 3) * n_embd);
 
-    float4 * o0 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t) * 4 + 0) * n_embd);
-    float4 * o1 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t) * 4 + 1) * n_embd);
-    float4 * o2 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t) * 4 + 2) * n_embd);
-    float4 * o3 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t) * 4 + 3) * n_embd);
+    float4 * o0 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t0) * 4 + 0) * n_embd);
+    float4 * o1 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t0) * 4 + 1) * n_embd);
+    float4 * o2 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t0) * 4 + 2) * n_embd);
+    float4 * o3 = reinterpret_cast<float4 *>(out + (static_cast<size_t>(t0) * 4 + 3) * n_embd);
 
     const uint2 * w0_p = reinterpret_cast<const uint2 *>(hc_fn + static_cast<size_t>(row) * hc_dim + 0 * n_embd);
     const uint2 * w1_p = reinterpret_cast<const uint2 *>(hc_fn + static_cast<size_t>(row) * hc_dim + 1 * n_embd);
     const uint2 * w2_p = reinterpret_cast<const uint2 *>(hc_fn + static_cast<size_t>(row) * hc_dim + 2 * n_embd);
     const uint2 * w3_p = reinterpret_cast<const uint2 *>(hc_fn + static_cast<size_t>(row) * hc_dim + 3 * n_embd);
 
-    auto dot_bf16_4 = [](const float4 & v, const uint2 & wp) -> float {
-        return __uint_as_float((wp.x & 0xffffu) << 16) * v.x
-             + __uint_as_float(wp.x & 0xffff0000u)     * v.y
-             + __uint_as_float((wp.y & 0xffffu) << 16) * v.z
-             + __uint_as_float(wp.y & 0xffff0000u)     * v.w;
-    };
+    float ss0 = 0.0f, dot0 = 0.0f;
+    float ss1 = 0.0f, dot1 = 0.0f;
 
-    float ss = 0.0f, dot = 0.0f;
-    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-        const float4 sv = s_ptr[i];
-        const float4 v0 = r0[i], v1 = r1[i], v2 = r2[i], v3 = r3[i];
-
-        const float4 y0 = make_float4(
-            p0 * sv.x + c00 * v0.x + c01 * v1.x + c02 * v2.x + c03 * v3.x,
-            p0 * sv.y + c00 * v0.y + c01 * v1.y + c02 * v2.y + c03 * v3.y,
-            p0 * sv.z + c00 * v0.z + c01 * v1.z + c02 * v2.z + c03 * v3.z,
-            p0 * sv.w + c00 * v0.w + c01 * v1.w + c02 * v2.w + c03 * v3.w);
-        const float4 y1 = make_float4(
-            p1 * sv.x + c10 * v0.x + c11 * v1.x + c12 * v2.x + c13 * v3.x,
-            p1 * sv.y + c10 * v0.y + c11 * v1.y + c12 * v2.y + c13 * v3.y,
-            p1 * sv.z + c10 * v0.z + c11 * v1.z + c12 * v2.z + c13 * v3.z,
-            p1 * sv.w + c10 * v0.w + c11 * v1.w + c12 * v2.w + c13 * v3.w);
-        const float4 y2 = make_float4(
-            p2 * sv.x + c20 * v0.x + c21 * v1.x + c22 * v2.x + c23 * v3.x,
-            p2 * sv.y + c20 * v0.y + c21 * v1.y + c22 * v2.y + c23 * v3.y,
-            p2 * sv.z + c20 * v0.z + c21 * v1.z + c22 * v2.z + c23 * v3.z,
-            p2 * sv.w + c20 * v0.w + c21 * v1.w + c22 * v2.w + c23 * v3.w);
-        const float4 y3 = make_float4(
-            p3 * sv.x + c30 * v0.x + c31 * v1.x + c32 * v2.x + c33 * v3.x,
-            p3 * sv.y + c30 * v0.y + c31 * v1.y + c32 * v2.y + c33 * v3.y,
-            p3 * sv.z + c30 * v0.z + c31 * v1.z + c32 * v2.z + c33 * v3.z,
-            p3 * sv.w + c30 * v0.w + c31 * v1.w + c32 * v2.w + c33 * v3.w);
-
-        if (row == 0) {
-            o0[i] = y0; o1[i] = y1; o2[i] = y2; o3[i] = y3;
-        }
-        ss += y0.x * y0.x + y0.y * y0.y + y0.z * y0.z + y0.w * y0.w
-            + y1.x * y1.x + y1.y * y1.y + y1.z * y1.z + y1.w * y1.w
-            + y2.x * y2.x + y2.y * y2.y + y2.z * y2.z + y2.w * y2.w
-            + y3.x * y3.x + y3.y * y3.y + y3.z * y3.z + y3.w * y3.w;
-        dot += dot_bf16_4(y0, __ldg(&w0_p[i])) + dot_bf16_4(y1, __ldg(&w1_p[i]))
-             + dot_bf16_4(y2, __ldg(&w2_p[i])) + dot_bf16_4(y3, __ldg(&w3_p[i]));
+    float q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    float d00 = 0, d01 = 0, d02 = 0, d03 = 0;
+    float d10 = 0, d11 = 0, d12 = 0, d13 = 0;
+    float d20 = 0, d21 = 0, d22 = 0, d23 = 0;
+    float d30 = 0, d31 = 0, d32 = 0, d33 = 0;
+    const float4 * s_ptr1 = nullptr, * r10 = nullptr, * r11 = nullptr, * r12 = nullptr, * r13 = nullptr;
+    float4 * o10 = nullptr, * o11 = nullptr, * o12 = nullptr, * o13 = nullptr;
+    if constexpr (T2) {
+        const float * pB = post + 4;
+        const float * cB = comb + 16;
+        q0 = pB[0]; q1 = pB[1]; q2 = pB[2]; q3 = pB[3];
+        d00 = cB[0]; d01 = cB[4]; d02 = cB[8];  d03 = cB[12];
+        d10 = cB[1]; d11 = cB[5]; d12 = cB[9];  d13 = cB[13];
+        d20 = cB[2]; d21 = cB[6]; d22 = cB[10]; d23 = cB[14];
+        d30 = cB[3]; d31 = cB[7]; d32 = cB[11]; d33 = cB[15];
+        s_ptr1 = reinterpret_cast<const float4 *>(sub + static_cast<size_t>(1) * n_embd);
+        r10 = reinterpret_cast<const float4 *>(residual + 4 * n_embd);
+        r11 = reinterpret_cast<const float4 *>(residual + 5 * n_embd);
+        r12 = reinterpret_cast<const float4 *>(residual + 6 * n_embd);
+        r13 = reinterpret_cast<const float4 *>(residual + 7 * n_embd);
+        o10 = reinterpret_cast<float4 *>(out + 4 * n_embd);
+        o11 = reinterpret_cast<float4 *>(out + 5 * n_embd);
+        o12 = reinterpret_cast<float4 *>(out + 6 * n_embd);
+        o13 = reinterpret_cast<float4 *>(out + 7 * n_embd);
     }
 
-    __shared__ float s_ss[8];
-    __shared__ float s_dot[8];
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const uint2 w0v = __ldg(&w0_p[i]);
+        const uint2 w1v = __ldg(&w1_p[i]);
+        const uint2 w2v = __ldg(&w2_p[i]);
+        const uint2 w3v = __ldg(&w3_p[i]);
+
+        {
+            const float4 sv = s_ptr[i];
+            const float4 v0 = r0[i], v1 = r1[i], v2 = r2[i], v3 = r3[i];
+            const float4 y0 = make_float4(
+                p0 * sv.x + c00 * v0.x + c01 * v1.x + c02 * v2.x + c03 * v3.x,
+                p0 * sv.y + c00 * v0.y + c01 * v1.y + c02 * v2.y + c03 * v3.y,
+                p0 * sv.z + c00 * v0.z + c01 * v1.z + c02 * v2.z + c03 * v3.z,
+                p0 * sv.w + c00 * v0.w + c01 * v1.w + c02 * v2.w + c03 * v3.w);
+            const float4 y1 = make_float4(
+                p1 * sv.x + c10 * v0.x + c11 * v1.x + c12 * v2.x + c13 * v3.x,
+                p1 * sv.y + c10 * v0.y + c11 * v1.y + c12 * v2.y + c13 * v3.y,
+                p1 * sv.z + c10 * v0.z + c11 * v1.z + c12 * v2.z + c13 * v3.z,
+                p1 * sv.w + c10 * v0.w + c11 * v1.w + c12 * v2.w + c13 * v3.w);
+            const float4 y2 = make_float4(
+                p2 * sv.x + c20 * v0.x + c21 * v1.x + c22 * v2.x + c23 * v3.x,
+                p2 * sv.y + c20 * v0.y + c21 * v1.y + c22 * v2.y + c23 * v3.y,
+                p2 * sv.z + c20 * v0.z + c21 * v1.z + c22 * v2.z + c23 * v3.z,
+                p2 * sv.w + c20 * v0.w + c21 * v1.w + c22 * v2.w + c23 * v3.w);
+            const float4 y3 = make_float4(
+                p3 * sv.x + c30 * v0.x + c31 * v1.x + c32 * v2.x + c33 * v3.x,
+                p3 * sv.y + c30 * v0.y + c31 * v1.y + c32 * v2.y + c33 * v3.y,
+                p3 * sv.z + c30 * v0.z + c31 * v1.z + c32 * v2.z + c33 * v3.z,
+                p3 * sv.w + c30 * v0.w + c31 * v1.w + c32 * v2.w + c33 * v3.w);
+
+            if (row == 0) {
+                o0[i] = y0; o1[i] = y1; o2[i] = y2; o3[i] = y3;
+            }
+            ss0 += y0.x * y0.x + y0.y * y0.y + y0.z * y0.z + y0.w * y0.w
+                 + y1.x * y1.x + y1.y * y1.y + y1.z * y1.z + y1.w * y1.w
+                 + y2.x * y2.x + y2.y * y2.y + y2.z * y2.z + y2.w * y2.w
+                 + y3.x * y3.x + y3.y * y3.y + y3.z * y3.z + y3.w * y3.w;
+            dot0 += dot_h16_4<IS_F16>(y0, w0v) + dot_h16_4<IS_F16>(y1, w1v)
+                  + dot_h16_4<IS_F16>(y2, w2v) + dot_h16_4<IS_F16>(y3, w3v);
+        }
+        if constexpr (T2) {
+            const float4 sv = s_ptr1[i];
+            const float4 v0 = r10[i], v1 = r11[i], v2 = r12[i], v3 = r13[i];
+            const float4 y0 = make_float4(
+                q0 * sv.x + d00 * v0.x + d01 * v1.x + d02 * v2.x + d03 * v3.x,
+                q0 * sv.y + d00 * v0.y + d01 * v1.y + d02 * v2.y + d03 * v3.y,
+                q0 * sv.z + d00 * v0.z + d01 * v1.z + d02 * v2.z + d03 * v3.z,
+                q0 * sv.w + d00 * v0.w + d01 * v1.w + d02 * v2.w + d03 * v3.w);
+            const float4 y1 = make_float4(
+                q1 * sv.x + d10 * v0.x + d11 * v1.x + d12 * v2.x + d13 * v3.x,
+                q1 * sv.y + d10 * v0.y + d11 * v1.y + d12 * v2.y + d13 * v3.y,
+                q1 * sv.z + d10 * v0.z + d11 * v1.z + d12 * v2.z + d13 * v3.z,
+                q1 * sv.w + d10 * v0.w + d11 * v1.w + d12 * v2.w + d13 * v3.w);
+            const float4 y2 = make_float4(
+                q2 * sv.x + d20 * v0.x + d21 * v1.x + d22 * v2.x + d23 * v3.x,
+                q2 * sv.y + d20 * v0.y + d21 * v1.y + d22 * v2.y + d23 * v3.y,
+                q2 * sv.z + d20 * v0.z + d21 * v1.z + d22 * v2.z + d23 * v3.z,
+                q2 * sv.w + d20 * v0.w + d21 * v1.w + d22 * v2.w + d23 * v3.w);
+            const float4 y3 = make_float4(
+                q3 * sv.x + d30 * v0.x + d31 * v1.x + d32 * v2.x + d33 * v3.x,
+                q3 * sv.y + d30 * v0.y + d31 * v1.y + d32 * v2.y + d33 * v3.y,
+                q3 * sv.z + d30 * v0.z + d31 * v1.z + d32 * v2.z + d33 * v3.z,
+                q3 * sv.w + d30 * v0.w + d31 * v1.w + d32 * v2.w + d33 * v3.w);
+
+            if (row == 0) {
+                o10[i] = y0; o11[i] = y1; o12[i] = y2; o13[i] = y3;
+            }
+            ss1 += y0.x * y0.x + y0.y * y0.y + y0.z * y0.z + y0.w * y0.w
+                 + y1.x * y1.x + y1.y * y1.y + y1.z * y1.z + y1.w * y1.w
+                 + y2.x * y2.x + y2.y * y2.y + y2.z * y2.z + y2.w * y2.w
+                 + y3.x * y3.x + y3.y * y3.y + y3.z * y3.z + y3.w * y3.w;
+            dot1 += dot_h16_4<IS_F16>(y0, w0v) + dot_h16_4<IS_F16>(y1, w1v)
+                  + dot_h16_4<IS_F16>(y2, w2v) + dot_h16_4<IS_F16>(y3, w3v);
+        }
+    }
+
+    __shared__ float s_ss0[8], s_dot0[8];
+    __shared__ float s_ss1[8], s_dot1[8];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    ss  = warp_sum(ss);
-    dot = warp_sum(dot);
-    if (lane == 0) { s_ss[warp] = ss; s_dot[warp] = dot; }
+    ss0  = warp_sum(ss0);
+    dot0 = warp_sum(dot0);
+    if constexpr (T2) {
+        ss1  = warp_sum(ss1);
+        dot1 = warp_sum(dot1);
+    }
+    if (lane == 0) {
+        s_ss0[warp] = ss0; s_dot0[warp] = dot0;
+        if constexpr (T2) { s_ss1[warp] = ss1; s_dot1[warp] = dot1; }
+    }
     __syncthreads();
 
     if (warp == 0) {
-        float t_ss  = (lane < 8) ? s_ss[lane]  : 0.0f;
-        float t_dot = (lane < 8) ? s_dot[lane] : 0.0f;
-        t_ss  = warp_sum(t_ss);
-        t_dot = warp_sum(t_dot);
+        float t_ss0  = warp_sum((lane < 8) ? s_ss0[lane]  : 0.0f);
+        float t_dot0 = warp_sum((lane < 8) ? s_dot0[lane] : 0.0f);
         if (lane == 0) {
-            const float inv_rms = rsqrtf(t_ss / static_cast<float>(hc_dim) + rms_eps);
-            mixes[static_cast<size_t>(t) * n_out + row] = t_dot * inv_rms;
+            const float inv_rms = rsqrtf(t_ss0 / static_cast<float>(hc_dim) + rms_eps);
+            mixes[static_cast<size_t>(t0) * n_out + row] = t_dot0 * inv_rms;
+        }
+        if constexpr (T2) {
+            float t_ss1  = warp_sum((lane < 8) ? s_ss1[lane]  : 0.0f);
+            float t_dot1 = warp_sum((lane < 8) ? s_dot1[lane] : 0.0f);
+            if (lane == 0) {
+                const float inv_rms = rsqrtf(t_ss1 / static_cast<float>(hc_dim) + rms_eps);
+                mixes[static_cast<size_t>(1) * n_out + row] = t_dot1 * inv_rms;
+            }
         }
     }
 }
 
-// Single-pass fused hc_post + hc_flat_rmsnorm_mix BF16 kernel for prefill (T >= 16, n_out <= 24).
-// Computes y0..y3 ONCE per 16-float4 chunk (24x less residual reads/ALU) and dots all n_out rows
-// concurrently via 24 half-warps (384 threads = 12 warps) with coalesced 128B BF16 loads.
-__global__ void hc_post_flat_rmsnorm_mix_bf16_singlepass_kernel(
+// Single-pass fused hc_post + hc_flat_rmsnorm_mix (BF16 or F16) kernel for prefill (T >= 16, n_out <= 24).
+template <bool IS_F16>
+__global__ void hc_post_flat_rmsnorm_mix_h16_singlepass_kernel(
     const float *    __restrict__ sub,
     const float *    __restrict__ residual,
     const float *    __restrict__ post,
@@ -543,13 +631,6 @@ __global__ void hc_post_flat_rmsnorm_mix_bf16_singlepass_kernel(
     const uint2 * w2_p = reinterpret_cast<const uint2 *>(hc_fn + static_cast<size_t>(row) * hc_dim + 2 * n_embd);
     const uint2 * w3_p = reinterpret_cast<const uint2 *>(hc_fn + static_cast<size_t>(row) * hc_dim + 3 * n_embd);
 
-    auto dot_bf16_4 = [](const float4 & v, const uint2 & wp) -> float {
-        return __uint_as_float((wp.x & 0xffffu) << 16) * v.x
-             + __uint_as_float(wp.x & 0xffff0000u)     * v.y
-             + __uint_as_float((wp.y & 0xffffu) << 16) * v.z
-             + __uint_as_float(wp.y & 0xffff0000u)     * v.w;
-    };
-
     float ss = 0.0f;
     float dot = 0.0f;
     for (int base = 0; base < n4; base += 16) {
@@ -586,10 +667,10 @@ __global__ void hc_post_flat_rmsnorm_mix_bf16_singlepass_kernel(
         }
         __syncthreads();
         if (hw < n_out && i < n4) {
-            dot += dot_bf16_4(s_y[0][sl], __ldg(&w0_p[i]))
-                 + dot_bf16_4(s_y[1][sl], __ldg(&w1_p[i]))
-                 + dot_bf16_4(s_y[2][sl], __ldg(&w2_p[i]))
-                 + dot_bf16_4(s_y[3][sl], __ldg(&w3_p[i]));
+            dot += dot_h16_4<IS_F16>(s_y[0][sl], __ldg(&w0_p[i]))
+                 + dot_h16_4<IS_F16>(s_y[1][sl], __ldg(&w1_p[i]))
+                 + dot_h16_4<IS_F16>(s_y[2][sl], __ldg(&w2_p[i]))
+                 + dot_h16_4<IS_F16>(s_y[3][sl], __ldg(&w3_p[i]));
         }
         if (base + 16 < n4) __syncthreads();
     }
@@ -825,16 +906,41 @@ void launch_hc_post_flat_rmsnorm_mix(
     const DeviceTensor & hc_fn, float * d_mixes,
     int n_embd, int n_out, int n_tokens, float rms_eps, cudaStream_t stream) {
 
-    if (hc_fn.dtype == DType::BF16 && (n_embd & 3) == 0) {
+    if ((hc_fn.dtype == DType::BF16 || hc_fn.dtype == DType::F16) && (n_embd & 3) == 0) {
+        const bool is_f16 = (hc_fn.dtype == DType::F16);
         if (n_tokens >= 16 && n_out > 0 && n_out <= 24) {
-            hc_post_flat_rmsnorm_mix_bf16_singlepass_kernel<<<n_tokens, 384, 0, stream>>>(
-                d_sub, d_residual, d_post, d_comb, d_out,
-                static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+            if (is_f16) {
+                hc_post_flat_rmsnorm_mix_h16_singlepass_kernel<true><<<n_tokens, 384, 0, stream>>>(
+                    d_sub, d_residual, d_post, d_comb, d_out,
+                    static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+            } else {
+                hc_post_flat_rmsnorm_mix_h16_singlepass_kernel<false><<<n_tokens, 384, 0, stream>>>(
+                    d_sub, d_residual, d_post, d_comb, d_out,
+                    static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+            }
             return;
         }
-        hc_post_flat_rmsnorm_mix_bf16_kernel<<<dim3(n_out, n_tokens), 256, 0, stream>>>(
-            d_sub, d_residual, d_post, d_comb, d_out,
-            static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+        if (n_tokens == 2) {
+            if (is_f16) {
+                hc_post_flat_rmsnorm_mix_h16_kernel<true, true><<<dim3(n_out, 1), 256, 0, stream>>>(
+                    d_sub, d_residual, d_post, d_comb, d_out,
+                    static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+            } else {
+                hc_post_flat_rmsnorm_mix_h16_kernel<false, true><<<dim3(n_out, 1), 256, 0, stream>>>(
+                    d_sub, d_residual, d_post, d_comb, d_out,
+                    static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+            }
+            return;
+        }
+        if (is_f16) {
+            hc_post_flat_rmsnorm_mix_h16_kernel<true, false><<<dim3(n_out, n_tokens), 256, 0, stream>>>(
+                d_sub, d_residual, d_post, d_comb, d_out,
+                static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+        } else {
+            hc_post_flat_rmsnorm_mix_h16_kernel<false, false><<<dim3(n_out, n_tokens), 256, 0, stream>>>(
+                d_sub, d_residual, d_post, d_comb, d_out,
+                static_cast<const uint16_t *>(hc_fn.ptr), d_mixes, n_embd, n_out, rms_eps);
+        }
         return;
     }
     launch_hc_post(d_sub, d_residual, d_post, d_comb, d_out, n_embd, n_tokens, stream);

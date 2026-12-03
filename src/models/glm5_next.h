@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // for LayerHook, MtpStats
+#include "core/model_interface.h"
+#include "models/glm5_next_config.h"
 #include "sampler/sampler.h"
 
 #include <cublas_v2.h>
@@ -13,39 +14,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct Glm5Config {
-    int   n_blocks             = 46;
-    int   n_layers             = 45;
-    int   n_dense_lead         = 3;
-    int   n_nextn              = 1;
-    int   n_embd               = 4096;
-    int   n_ff_dense           = 12288;
-    int   n_vocab              = 154880;
-    int   n_head               = 64;
-    int   kda_head_dim         = 128;
-    float kda_gate_lower_bound = -5.0f;
-    int   q_lora_rank          = 1536;
-    int   kv_lora_rank         = 512;
-    int   qk_head_dim_mla      = 256;
-    int   v_head_dim_mla       = 256;
-    int   n_expert             = 288;
-    int   n_expert_used        = 8;
-    int   n_ff_exp             = 2048;
-    int   n_ff_shexp           = 2048;
-    bool  expert_weights_norm  = true;
-    float expert_weights_scale = 2.5f;
-    int   hc_mult              = 4;
-    int   hc_sinkhorn_iters    = 20;
-    float hc_eps               = 1e-6f;
-    float rms_eps              = 1e-5f;
-    int   max_ctx              = 8192;
-    bool  kv_q8_0              = true;
-
-    std::vector<int>   head_count_kv;       // [n_blocks]: 0 = KDA, 1 = MLA
-    std::vector<float> swiglu_clamp_exp;    // [n_blocks]
-    std::vector<float> swiglu_clamp_shexp;  // [n_blocks]
-};
 
 struct Glm5LayerWeights {
     int  device = 0;
@@ -100,6 +68,15 @@ public:
               int max_ctx = 8192,
               bool kv_q8_0 = true,
               bool load_mtp = true);
+
+    void load(const std::string & gguf_path,
+              const std::vector<int> & gpu_ids,
+              const std::vector<float> & split_weights,
+              int max_ctx,
+              KvCacheType kv_type,
+              bool load_mtp = true) {
+        load(gguf_path, gpu_ids, split_weights, max_ctx, kv_type != KvCacheType::F16, load_mtp);
+    }
 
     void reset_state(); // Zeroes KDA conv & recurrent states before a new conversation!
 

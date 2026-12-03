@@ -73,14 +73,26 @@ float f16_to_f32(uint16_t h);
 uint16_t f32_to_f16(float f);
 float bf16_to_f32(uint16_t b);
 
-// Quantize FP32 rows [T, K] to CpuActQ8_0 [T, K/32] or CpuActQ8_K [T, K/256]
+// Quantize FP32 rows [T, K] to CpuActQ8_0 [T, K/32], CpuActQ8_K [T, K/256], or SoA Q4_0
 void quantize_row_q8_0(const float * x, CpuActQ8_0 * dst, int K);
 void quantize_rows_q8_0(ThreadPool & pool, const float * x, CpuActQ8_0 * dst, int T, int K);
 void quantize_row_q8_k(const float * x, CpuActQ8_K * dst, int K);
 void quantize_rows_q8_k(ThreadPool & pool, const float * x, CpuActQ8_K * dst, int T, int K);
+void quantize_row_q4_0_soa(const float * x, uint8_t * dst_qs, uint16_t * dst_d, int K);
 
 // Embedding lookup: dst[t, 0..n_embd) = W[tokens[t], :]
 void embedding_lookup(const CpuTensor & W, const int32_t * tokens, float * dst, int n_embd, int T);
+
+// Parallel prefix/slice embedding lookup: dst[t, 0..n_cols_out) = W[tokens[t], k0..k0+n_cols_out)
+// where full row width is W.ne[0]. Uses ThreadPool when T >= 2 and issues MADV_WILLNEED for large NVMe tables.
+void embedding_lookup_slice_mt(ThreadPool & pool,
+                               const CpuTensor & W,
+                               const int32_t * tokens,
+                               float * dst,
+                               int k0,
+                               int n_cols_out,
+                               int T,
+                               bool async_nvme_hint = false);
 
 // Dequantize one full row of K elements to FP32 (supports all CPU linear dtypes).
 void dequant_row_to_f32(DType dt, const void * row_ptr, int K, float * dst);
@@ -280,5 +292,54 @@ void moe_ffn_with_shared(
 
 // Parallel argmax over FP32 logits
 int32_t argmax_f32(const float * logits, int n_vocab);
+
+// 4-stream Manifold Hyper-Connection (mHC-4) Sinkhorn primitives (GLM-5-Next & Maxwell-MoE)
+void hc_flat_rmsnorm_mix(
+    ThreadPool & pool,
+    const float * inpL, const CpuTensor & hc_fn, float * mixes,
+    int hc_dim, int n_out, int T, float rms_eps);
+
+void hc_sinkhorn4_pre_rmsnorm(
+    const float * inpL, const float * mixes,
+    const float * hc_scale, const float * hc_base, const float * norm_w,
+    float * post_out, float * comb_out, float * x_norm_out,
+    int n_embd, int T, int sinkhorn_iters, float hc_eps, float rms_eps);
+
+void hc_post4(
+    const float * sub, const float * residual,
+    const float * post, const float * comb, float * out,
+    int n_embd, int T);
+
+void hc_mean4_rmsnorm(
+    const float * inpL, const float * out_norm_w, float * out,
+    int n_embd, int T, float rms_eps);
+
+// 512-dim latent MLA (no RoPE) KV write & attention (GLM-5-Next; supports F16, Q8_0, Q4_0 KV)
+size_t mla_d512_kv_bytes_per_pos(KvCacheType kv_type);
+
+void mla_d512_kv_write(
+    const float * kv_lat, const int32_t * pos,
+    void * kv_cache, KvCacheType kv_type, int T);
+
+void mla_attn_d512(
+    ThreadPool & pool,
+    const float * q_abs, const void * kv_cache, KvCacheType kv_type,
+    const int32_t * pos, float * out,
+    int T, int n_heads, float scale);
+
+// GQA head_dim=256 KV write & causal attention (SenseNova-Loop; supports F16, Q8_0, Q4_0 KV)
+size_t gqa_d256_kv_row_bytes(int n_head_kv, KvCacheType kv_type);
+
+void gqa_kv_write_d256(
+    const float * k, const float * v, const int32_t * pos,
+    void * k_cache, void * v_cache, KvCacheType kv_type,
+    int T, int n_head_kv);
+
+void gqa_attn_d256(
+    ThreadPool & pool,
+    const float * q, const void * k_cache, const void * v_cache, KvCacheType kv_type,
+    const int32_t * pos, float * out,
+    int T, int n_head, int n_head_kv, float scale,
+    const int32_t * sel_pos = nullptr, const int32_t * sel_len = nullptr, int max_sel = 0);
 
 } // namespace rookery::cpu

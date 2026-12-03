@@ -1,4 +1,5 @@
 #include "models/gemma4.h"
+#include "models/gemma4_runner.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -74,7 +75,11 @@ Gemma4Model::~Gemma4Model() {
         cudaSetDevice(rt.device);
         if (rt.cublas)     cublasDestroy(rt.cublas);
         if (rt.done_event) cudaEventDestroy(rt.done_event);
+        if (rt.ev_fork)    cudaEventDestroy(rt.ev_fork);
+        if (rt.ev_join)    cudaEventDestroy(rt.ev_join);
         if (rt.stream)     cudaStreamDestroy(rt.stream);
+        if (rt.stream_aux) cudaStreamDestroy(rt.stream_aux);
+        cudaFree(rt.d_scratch_aux);
         cudaFree(rt.d_cur);
         cudaFree(rt.d_norm);
         cudaFree(rt.d_sub);
@@ -85,6 +90,14 @@ Gemma4Model::~Gemma4Model() {
         cudaFree(rt.d_attn_out);
         cudaFree(rt.d_ff_gate);
         cudaFree(rt.d_ff_up);
+        cudaFree(rt.d_ff_mlp);
+        cudaFree(rt.d_ff_moe);
+        cudaFree(rt.d_router);
+        cudaFree(rt.d_top_ids);
+        cudaFree(rt.d_top_w);
+        cudaFree(rt.d_res_router);
+        cudaFree(rt.d_res_top_ids);
+        cudaFree(rt.d_res_top_w);
         cudaFree(rt.d_ple_raw);
         cudaFree(rt.d_ple_proj);
         cudaFree(rt.d_ple);
@@ -118,98 +131,8 @@ void Gemma4Model::load(const std::string & gguf_path,
 
     const auto t0 = std::chrono::steady_clock::now();
     auto sg = ShardedGguf::open(gguf_path);
-    const std::string arch = sg.get_str("general.architecture");
-    if (arch != "gemma4") {
-        throw std::runtime_error("Gemma4Model::load: expected general.architecture='gemma4', got '" + arch + "'");
-    }
-
-    const GgufFile & meta = sg.meta();
-    cfg_.n_layers              = static_cast<int>(sg.get_u64("gemma4.block_count", 35));
-    cfg_.n_embd                = static_cast<int>(sg.get_u64("gemma4.embedding_length", 1536));
-    cfg_.n_head                = static_cast<int>(sg.get_u64("gemma4.attention.head_count", 8));
-    cfg_.head_dim_full         = static_cast<int>(sg.get_u64("gemma4.attention.key_length", 512));
-    cfg_.head_dim_swa          = static_cast<int>(sg.get_u64("gemma4.attention.key_length_swa", 256));
-    cfg_.rope_dim_full         = static_cast<int>(sg.get_u64("gemma4.rope.dimension_count", cfg_.head_dim_full));
-    cfg_.rope_dim_swa          = static_cast<int>(sg.get_u64("gemma4.rope.dimension_count_swa", cfg_.head_dim_swa));
-    cfg_.rope_freq_base_full   = static_cast<float>(sg.get_f64("gemma4.rope.freq_base", 1000000.0));
-    cfg_.rope_freq_base_swa    = static_cast<float>(sg.get_f64("gemma4.rope.freq_base_swa", 10000.0));
-    cfg_.rope_scale_full       = std::max(1.0f, rope_scale_full);
-    cfg_.rms_eps               = static_cast<float>(sg.get_f64("gemma4.attention.layer_norm_rms_epsilon", 1e-6));
-    cfg_.sliding_window        = static_cast<int>(sg.get_u64("gemma4.attention.sliding_window", 512));
-    cfg_.shared_kv_layers      = static_cast<int>(sg.get_u64("gemma4.attention.shared_kv_layers", 0));
-    cfg_.n_layer_kv_from_start = cfg_.n_layers - cfg_.shared_kv_layers;
-    cfg_.n_embd_per_layer      = static_cast<int>(sg.get_u64("gemma4.embedding_length_per_layer_input", 0));
-    cfg_.final_logit_softcap   = static_cast<float>(sg.get_f64("gemma4.final_logit_softcapping", 30.0));
-    cfg_.max_ctx               = max_ctx;
-    cfg_.kv_type               = kv_type;
-
-    const auto tok_loc = sg.find_tensor("token_embd.weight");
-    if (!tok_loc.info) throw std::runtime_error("Gemma4Model::load: missing token_embd.weight");
-    cfg_.n_vocab = static_cast<int>(tok_loc.info->ne[1]);
-
-    // Per-layer head_count_kv (array on 12B/26B/31B, scalar on E2B/E4B)
-    cfg_.n_head_kv.assign(cfg_.n_layers, 1);
-    if (meta.has_kv("gemma4.attention.head_count_kv")) {
-        const auto & kvv = meta.kv("gemma4.attention.head_count_kv");
-        if (auto * vu = std::get_if<std::vector<uint64_t>>(&kvv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vu->size()); ++il) {
-                cfg_.n_head_kv[il] = static_cast<int>((*vu)[il]);
-            }
-        } else if (auto * vi = std::get_if<std::vector<int64_t>>(&kvv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vi->size()); ++il) {
-                cfg_.n_head_kv[il] = static_cast<int>((*vi)[il]);
-            }
-        } else {
-            int scalar_kv = static_cast<int>(kvv.as_u64());
-            cfg_.n_head_kv.assign(cfg_.n_layers, scalar_kv);
-        }
-    }
-    cfg_.max_head_kv = 1;
-    for (int k : cfg_.n_head_kv) cfg_.max_head_kv = std::max(cfg_.max_head_kv, k);
-
-    // Per-layer feed_forward_length (array or scalar)
-    cfg_.n_ff.assign(cfg_.n_layers, 6144);
-    if (meta.has_kv("gemma4.feed_forward_length")) {
-        const auto & fv = meta.kv("gemma4.feed_forward_length");
-        if (auto * vu = std::get_if<std::vector<uint64_t>>(&fv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vu->size()); ++il) {
-                cfg_.n_ff[il] = static_cast<int>((*vu)[il]);
-            }
-        } else if (auto * vi = std::get_if<std::vector<int64_t>>(&fv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vi->size()); ++il) {
-                cfg_.n_ff[il] = static_cast<int>((*vi)[il]);
-            }
-        } else {
-            int scalar_ff = static_cast<int>(fv.as_u64());
-            cfg_.n_ff.assign(cfg_.n_layers, scalar_ff);
-        }
-    }
-
-    // Per-layer sliding_window_pattern
-    cfg_.is_swa.assign(cfg_.n_layers, true);
-    if (meta.has_kv("gemma4.attention.sliding_window_pattern")) {
-        const auto & pv = meta.kv("gemma4.attention.sliding_window_pattern");
-        if (auto * vb = std::get_if<std::vector<bool>>(&pv.data)) {
-            for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(vb->size()); ++il) {
-                cfg_.is_swa[il] = (*vb)[il];
-            }
-        }
-    }
-
-    // KV sharing map & ring-buffer capacities (SWA layers only need sliding_window + max_batch slots!)
-    cfg_.kv_source.resize(cfg_.n_layers);
-    cfg_.kv_cap.resize(cfg_.n_layers);
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        if (il < cfg_.n_layer_kv_from_start) {
-            cfg_.kv_source[il] = il;
-        } else {
-            cfg_.kv_source[il] = cfg_.n_layer_kv_from_start - (cfg_.is_swa[il] ? 2 : 1);
-            if (cfg_.kv_source[il] < 0) cfg_.kv_source[il] = 0;
-        }
-        cfg_.kv_cap[il] = (cfg_.is_swa[il] && cfg_.sliding_window > 0)
-            ? std::min(cfg_.max_ctx, cfg_.sliding_window + max_batch_)
-            : cfg_.max_ctx;
-    }
+    const int swa_slack = std::max(max_batch_, 4096);
+    cfg_ = parse_gemma4_config(sg, max_ctx, kv_type, rope_scale_full, swa_slack);
 
     // Partition layers across GPUs
     const size_t n_gpus = gpu_ids.size();
@@ -327,6 +250,40 @@ void Gemma4Model::load(const std::string & gguf_path,
             L.ffn_down      = pool_.upload(sg, pfx + "ffn_down.weight",      dev, conv_bf16, true);
             L.ffn_post_norm = pool_.upload(sg, pfx + "post_ffw_norm.weight", dev, false, true);
 
+            L.is_moe = (sg.find_tensor(pfx + "ffn_gate_inp.weight").info != nullptr);
+            if (L.is_moe) {
+                L.ffn_pre_norm_2      = pool_.upload(sg, pfx + "pre_ffw_norm_2.weight",     dev, false, true);
+                L.ffn_post_norm_1     = pool_.upload(sg, pfx + "post_ffw_norm_1.weight",    dev, false, true);
+                L.ffn_post_norm_2     = pool_.upload(sg, pfx + "post_ffw_norm_2.weight",    dev, false, true);
+                if (device_sm_version(dev) == 60) {
+                    L.ffn_gate_inp    = pool_.upload_as_f16(sg, pfx + "ffn_gate_inp.weight", dev, true);
+                } else {
+                    L.ffn_gate_inp    = pool_.upload(sg, pfx + "ffn_gate_inp.weight",       dev, conv_bf16, true);
+                }
+                L.ffn_gate_inp_scale  = pool_.upload(sg, pfx + "ffn_gate_inp.scale",        dev, false, true);
+                L.ffn_gate_up_exps    = pool_.upload(sg, pfx + "ffn_gate_up_exps.weight",   dev, conv_bf16, false);
+                if (!L.ffn_gate_up_exps.valid()) {
+                    L.ffn_gate_exps   = pool_.upload(sg, pfx + "ffn_gate_exps.weight",      dev, conv_bf16, true);
+                    L.ffn_up_exps     = pool_.upload(sg, pfx + "ffn_up_exps.weight",        dev, conv_bf16, true);
+                }
+                L.ffn_down_exps       = pool_.upload(sg, pfx + "ffn_down_exps.weight",      dev, conv_bf16, true);
+                L.ffn_down_exps_scale = pool_.upload(sg, pfx + "ffn_down_exps.scale",       dev, false, false);
+            }
+
+            if (cfg_.res_moe_n_expert > 0 && cfg_.res_moe_n_expert_used > 0 && il >= cfg_.res_moe_layer_start) {
+                L.res_moe_gate_inp = pool_.upload(sg, pfx + "ffn_gate_inp.res_f32", dev, false, false);
+                if (L.res_moe_gate_inp.valid()) {
+                    L.res_moe_gate_exps = pool_.upload(sg, pfx + "ffn_gate_exps.res_weight", dev, conv_bf16, true);
+                    L.res_moe_up_exps   = pool_.upload(sg, pfx + "ffn_up_exps.res_weight",   dev, conv_bf16, true);
+                    L.res_moe_down_exps = pool_.upload(sg, pfx + "ffn_down_exps.res_weight", dev, conv_bf16, true);
+                    if (L.res_moe_gate_exps.dtype != DType::Q8_0 || !L.res_moe_gate_exps.is_soa ||
+                        L.res_moe_up_exps.dtype   != DType::Q8_0 || !L.res_moe_up_exps.is_soa ||
+                        L.res_moe_down_exps.dtype != DType::Q8_0 || !L.res_moe_down_exps.is_soa) {
+                        throw std::runtime_error("Gemma4Model: res_moe experts require Q8_0 weights (pass --res-dtype q8_0 to merge_resmoe_gguf.py)");
+                    }
+                }
+            }
+
             if (cfg_.n_embd_per_layer > 0) {
                 L.per_layer_inp_gate  = pool_.upload_as_f16(sg, pfx + "inp_gate.weight", dev, true);
                 L.per_layer_proj      = pool_.upload_as_f16(sg, pfx + "proj.weight",     dev, true);
@@ -337,13 +294,11 @@ void Gemma4Model::load(const std::string & gguf_path,
     }
     pool_.release_staging();
 
-    // Allocate KV caches only for layers [0 .. n_layer_kv_from_start)
-    k_cache_.assign(cfg_.n_layers, nullptr);
-    v_cache_.assign(cfg_.n_layers, nullptr);
-    auto kv_layer_bytes = [&](int il) -> size_t {
-        const int hd    = cfg_.is_swa[il] ? cfg_.head_dim_swa : cfg_.head_dim_full;
-        const int n_kv  = cfg_.n_head_kv[il];
-        const int cap   = cfg_.kv_cap[il];
+    // Adaptive SWA ring-buffer slack: shrink from 4096 -> max_batch_ (512) if needed to keep >= 420 MiB VRAM headroom
+    // (lets Gemma-4-26B fit full 128K q8_0 KV or 256K q4_0 KV cleanly on a single 16 GiB Tesla P100!)
+    auto kv_layer_bytes_for_cap = [&](int il, int cap) -> size_t {
+        const int hd   = cfg_.is_swa[il] ? cfg_.head_dim_swa : cfg_.head_dim_full;
+        const int n_kv = cfg_.n_head_kv[il];
         if (cfg_.kv_type == KvCacheType::Q8_0) {
             return static_cast<size_t>(cap) * n_kv * (hd / 32) * sizeof(BlockQ8_0);
         }
@@ -351,6 +306,32 @@ void Gemma4Model::load(const std::string & gguf_path,
             return static_cast<size_t>(cap) * n_kv * (hd / 32) * sizeof(BlockQ4_0);
         }
         return static_cast<size_t>(cap) * n_kv * hd * sizeof(__half);
+    };
+    for (size_t g = 0; g < n_gpus; ++g) {
+        const int dev = runtimes_[g].device;
+        cudaSetDevice(dev);
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        size_t kv_need = 0;
+        for (int il = runtimes_[g].layer_start; il < std::min(runtimes_[g].layer_end, cfg_.n_layer_kv_from_start); ++il) {
+            kv_need += 2 * kv_layer_bytes_for_cap(il, cfg_.kv_cap[il]);
+        }
+        if (kv_need + (420ULL << 20) > fb && cfg_.sliding_window > 0) {
+            const int tight_cap = std::min(cfg_.max_ctx, cfg_.sliding_window + max_batch_);
+            for (int il = runtimes_[g].layer_start; il < runtimes_[g].layer_end; ++il) {
+                if (cfg_.is_swa[il]) {
+                    cfg_.kv_cap[il] = tight_cap;
+                    layers_[il].kv_cap = tight_cap;
+                }
+            }
+        }
+    }
+
+    // Allocate KV caches only for layers [0 .. n_layer_kv_from_start)
+    k_cache_.assign(cfg_.n_layers, nullptr);
+    v_cache_.assign(cfg_.n_layers, nullptr);
+    auto kv_layer_bytes = [&](int il) -> size_t {
+        return kv_layer_bytes_for_cap(il, cfg_.kv_cap[il]);
     };
 
     size_t total_kv_bytes = 0;
@@ -410,6 +391,25 @@ void Gemma4Model::load(const std::string & gguf_path,
         ck(cudaMalloc(&rt.d_attn_out, Tmax * cfg_.n_head * max_hd * sizeof(float)), "g4 d_attn_out");
         ck(cudaMalloc(&rt.d_ff_gate,  Tmax * max_ff * sizeof(float)), "g4 d_ff_gate");
         ck(cudaMalloc(&rt.d_ff_up,    Tmax * max_ff * sizeof(float)), "g4 d_ff_up");
+        if (cfg_.n_expert > 0 || cfg_.res_moe_n_expert > 0) {
+            ck(cudaMalloc(&rt.d_ff_moe,  Tmax * H * sizeof(float)),                  "g4 d_ff_moe");
+        }
+        if (cfg_.n_expert > 0) {
+            ck(cudaMalloc(&rt.d_ff_mlp,  Tmax * H * sizeof(float)),                  "g4 d_ff_mlp");
+            ck(cudaMalloc(&rt.d_router,  Tmax * cfg_.n_expert * sizeof(float)),      "g4 d_router");
+            ck(cudaMalloc(&rt.d_top_ids, Tmax * cfg_.n_expert_used * sizeof(int32_t)), "g4 d_top_ids");
+            ck(cudaMalloc(&rt.d_top_w,   Tmax * cfg_.n_expert_used * sizeof(float)),   "g4 d_top_w");
+            ck(cudaStreamCreateWithFlags(&rt.stream_aux, cudaStreamNonBlocking),     "g4 stream_aux");
+            ck(cudaEventCreateWithFlags(&rt.ev_fork, cudaEventDisableTiming),        "g4 ev_fork");
+            ck(cudaEventCreateWithFlags(&rt.ev_join, cudaEventDisableTiming),        "g4 ev_join");
+            rt.scratch_aux_bytes = static_cast<size_t>(512) << 10; // 512 KiB for concurrent dense FFN decode
+            ck(cudaMalloc(&rt.d_scratch_aux, rt.scratch_aux_bytes),                  "g4 d_scratch_aux");
+        }
+        if (cfg_.res_moe_n_expert > 0 && cfg_.res_moe_n_expert_used > 0) {
+            ck(cudaMalloc(&rt.d_res_router,  Tmax * cfg_.res_moe_n_expert * sizeof(float)),      "g4 d_res_router");
+            ck(cudaMalloc(&rt.d_res_top_ids, Tmax * cfg_.res_moe_n_expert_used * sizeof(int32_t)), "g4 d_res_top_ids");
+            ck(cudaMalloc(&rt.d_res_top_w,   Tmax * cfg_.res_moe_n_expert_used * sizeof(float)),   "g4 d_res_top_w");
+        }
 
         if (cfg_.n_embd_per_layer > 0) {
             const size_t ple_tot = Tmax * cfg_.n_layers * cfg_.n_embd_per_layer * sizeof(float);
@@ -431,10 +431,14 @@ void Gemma4Model::load(const std::string & gguf_path,
 
         size_t free_vram = 0, total_vram = 0;
         cudaMemGetInfo(&free_vram, &total_vram);
-        // Use 144 MiB scratch when plenty of VRAM is free so large 12B FFN matrices (112.5 MiB F16) run in a single Hgemm!
-        rt.scratch_bytes = (free_vram > (static_cast<size_t>(512) << 20))
-            ? (static_cast<size_t>(144) << 20)
-            : (static_cast<size_t>(96) << 20);
+        // Use 144 MiB scratch when plenty of VRAM is free, scaling cleanly down to 64 MiB on tight single-GPU 128K-256K configs!
+        if (free_vram > (static_cast<size_t>(512) << 20)) {
+            rt.scratch_bytes = static_cast<size_t>(144) << 20;
+        } else if (free_vram > (static_cast<size_t>(280) << 20)) {
+            rt.scratch_bytes = static_cast<size_t>(96) << 20;
+        } else {
+            rt.scratch_bytes = static_cast<size_t>(64) << 20;
+        }
         ck(cudaMalloc(&rt.d_scratch, rt.scratch_bytes), "g4 d_scratch");
     }
 
@@ -509,13 +513,43 @@ void Gemma4Model::run_gpu_segment(size_t gi, int T, bool run_argmax, int pos_min
         p_end(tm_emb);
     }
 
-    // 2. Transformer layers owned by this GPU
-    const int layer_limit = (!compute_logits && hook_ == nullptr)
-        ? std::min(rt.layer_end, cfg_.n_layer_kv_from_start)
-        : rt.layer_end;
-    for (int il = rt.layer_start; il < layer_limit; ++il) {
-        // Prefill pruning before the first KV-shared layer (layers >= n_layer_kv_from_start do not write KV!)
-        if (prune_prefill && il == cfg_.n_layer_kv_from_start && T_cur > 1) {
+    // 2. Transformer layers owned by this GPU (shared topology via run_gemma4_layers)
+    struct CudaOps {
+        Gemma4Model * self;
+        DevRuntime & rt;
+        cudaStream_t st;
+        int H;
+        int sm;
+        int pos_min;
+        int pos_max;
+        int & ple_tok_off;
+        bool do_prof;
+        cudaEvent_t * pe;
+        float & tm_qkv;
+        float & tm_rope;
+        float & tm_attn;
+        float & tm_wo;
+        float & tm_ffn;
+        float & tm_ple;
+
+        void p_begin() {
+            if (do_prof) cudaEventRecord(pe[0], st);
+        }
+        void p_end(float & acc) {
+            if (do_prof) {
+                cudaEventRecord(pe[1], st);
+                cudaEventSynchronize(pe[1]);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, pe[0], pe[1]);
+                acc += ms;
+            }
+        }
+
+        bool is_moe(int il) const {
+            return self->layers_[il].is_moe;
+        }
+
+        void prune_to_last_token(int & T_cur) {
             ck(cudaMemcpyAsync(rt.d_cur, rt.d_cur + static_cast<size_t>(T_cur - 1) * H,
                                static_cast<size_t>(H) * sizeof(float), cudaMemcpyDeviceToDevice, st), "g4 prune cur");
             ck(cudaMemcpyAsync(rt.d_pos, rt.d_pos + (T_cur - 1),
@@ -524,165 +558,305 @@ void Gemma4Model::run_gpu_segment(size_t gi, int T, bool run_argmax, int pos_min
             T_cur = 1;
         }
 
-        const auto & L = layers_[il];
-        const int hd        = L.is_swa ? cfg_.head_dim_swa : cfg_.head_dim_full;
-        const int rdim      = L.is_swa ? cfg_.rope_dim_swa : cfg_.rope_dim_full;
-        const float fbase   = L.is_swa ? cfg_.rope_freq_base_swa : cfg_.rope_freq_base_full;
-        const float rscale  = L.is_swa ? 1.0f : cfg_.rope_scale_full;
-        const int swa_win   = L.is_swa ? cfg_.sliding_window : 0;
-        const int n_kv      = L.n_head_kv;
-        const int kv_cap    = layers_[L.kv_source].kv_cap;
+        void attention_block(int il, int T_cur) {
+            const auto & L      = self->layers_[il];
+            const auto & cfg    = self->cfg_;
+            const int hd        = L.is_swa ? cfg.head_dim_swa : cfg.head_dim_full;
+            const int rdim      = L.is_swa ? cfg.rope_dim_swa : cfg.rope_dim_full;
+            const float fbase   = L.is_swa ? cfg.rope_freq_base_swa : cfg.rope_freq_base_full;
+            const float rscale  = L.is_swa ? 1.0f : cfg.rope_scale_full;
+            const int swa_win   = L.is_swa ? cfg.sliding_window : 0;
+            const int n_kv      = L.n_head_kv;
+            const int kv_cap    = self->layers_[L.kv_source].kv_cap;
 
-        // 2.1 Pre-attention RMSNorm + Q/K/V projections
-        p_begin();
-        launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_norm, H, T_cur, cfg_.rms_eps, st);
-
-        if (L.has_kv) {
-            const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
-            float * ys[3]              = {rt.d_q, rt.d_k, rt.d_v};
-            const int n_mat = L.wv.valid() ? 3 : 2;
-            if (T_cur < 16 && L.wq.dtype == DType::Q4_0 && L.wk.dtype == DType::Q4_0 &&
-                (!L.wv.valid() || L.wv.dtype == DType::Q4_0) &&
-                try_launch_gemma4_linear_multi_q4_0(ws, ys, n_mat, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
-                if (!L.wv.valid()) {
-                    ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
-                }
-            } else if (T_cur < 16 && L.wq.dtype == DType::Q4_K && L.wk.dtype == DType::Q4_K &&
-                (!L.wv.valid() || L.wv.dtype == DType::Q4_K || (L.wv.dtype == DType::Q6_K && L.wv.is_soa))) {
-                bool done = false;
-                if (sm == 60) {
-                    done = try_launch_linear_multi_sm60_h2(ws, ys, n_mat, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-                }
-                if (!done) {
-                    launch_quantize_q8_1(rt.d_norm, rt.d_scratch, H, T_cur, st);
-                    launch_linear_multi_prequant(ws, ys, n_mat, rt.d_scratch, T_cur, st);
-                }
-                if (!L.wv.valid()) {
-                    ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
-                }
-            } else {
-                gemma4_linear(rt.cublas, L.wq, rt.d_norm, rt.d_q, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-                gemma4_linear(rt.cublas, L.wk, rt.d_norm, rt.d_k, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-                if (L.wv.valid()) {
-                    gemma4_linear(rt.cublas, L.wv, rt.d_norm, rt.d_v, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            // 2.1 Pre-attention RMSNorm + Q/K/V projections
+            p_begin();
+            if (L.has_kv) {
+                const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
+                float * ys[3]              = {rt.d_q, rt.d_k, rt.d_v};
+                const int n_mat = L.wv.valid() ? 3 : 2;
+                if (T_cur < 16 && sm == 60 && L.wq.dtype == DType::Q4_0 && L.wk.dtype == DType::Q4_0 &&
+                    (!L.wv.valid() || L.wv.dtype == DType::Q4_0) &&
+                    try_launch_gemma4_linear_multi_q4_0(ws, ys, n_mat, rt.d_cur, T_cur, rt.d_scratch, rt.scratch_bytes, st,
+                                                        static_cast<const float *>(L.attn_norm.ptr), cfg.rms_eps)) {
+                    if (!L.wv.valid()) {
+                        ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
+                    }
                 } else {
-                    ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
-                }
-            }
-        } else {
-            gemma4_linear(rt.cublas, L.wq, rt.d_norm, rt.d_q, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-        }
-        p_end(tm_qkv);
-
-        // 2.2 QK-Norm + Proportional NeoX RoPE + Unweighted V-Norm + KV Write
-        p_begin();
-        const float * d_rfreqs = L.rope_freqs.valid() ? static_cast<const float *>(L.rope_freqs.ptr) : nullptr;
-        launch_gemma4_qkv_norm_rope_kv_write(
-            rt.d_q, rt.d_k, rt.d_v,
-            static_cast<const float *>(L.attn_q_norm.ptr),
-            L.has_kv ? static_cast<const float *>(L.attn_k_norm.ptr) : nullptr,
-            d_rfreqs,
-            L.has_kv ? k_cache_[il] : nullptr,
-            L.has_kv ? v_cache_[il] : nullptr,
-            cfg_.kv_type, rt.d_pos, T_cur, cfg_.n_head, n_kv,
-            hd, rdim, kv_cap, cfg_.rms_eps, fbase, rscale, L.has_kv, st);
-        p_end(tm_rope);
-
-        // 2.3 Resolve KV cache pointers (own layer or shared kv_source / cross-GPU mirror)
-        const void * kc_ptr = k_cache_[L.kv_source];
-        const void * vc_ptr = v_cache_[L.kv_source];
-        if (!L.has_kv && layers_[L.kv_source].device != rt.device) {
-            for (const auto & m : kv_mirrors_) {
-                if (m.src_layer == L.kv_source && m.dst_dev == rt.device) {
-                    kc_ptr = m.k_buf;
-                    vc_ptr = m.v_buf;
-                    break;
-                }
-            }
-        }
-
-        // 2.4 Attention (scale = 1.0, SWA or Full)
-        p_begin();
-        launch_gemma4_attn(
-            rt.cublas, rt.d_q, kc_ptr, vc_ptr, cfg_.kv_type,
-            rt.d_pos, rt.d_attn_out, rt.d_scratch, rt.scratch_bytes,
-            T_cur, cfg_.n_head, n_kv, hd, kv_cap, swa_win, pos_min, pos_max, st);
-        p_end(tm_attn);
-
-        // 2.5 Output projection + Post-Attention RMSNorm + Residual Add
-        p_begin();
-        gemma4_linear(rt.cublas, L.wo, rt.d_attn_out, rt.d_sub, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-        launch_gemma4_post_norm_add_scale(
-            rt.d_cur, rt.d_sub, static_cast<const float *>(L.attn_post_norm.ptr),
-            nullptr, rt.d_attn_res, H, T_cur, cfg_.rms_eps, st);
-        p_end(tm_wo);
-
-        // 2.6 Dense GeGLU FFN + Post-FFN RMSNorm + Residual Add
-        p_begin();
-        launch_rmsnorm(rt.d_attn_res, static_cast<const float *>(L.ffn_norm.ptr), rt.d_norm, H, T_cur, cfg_.rms_eps, st);
-        if (sm == 60 && L.ffn_gate.dtype == DType::Q4_0 && L.ffn_up.dtype == DType::Q4_0 && L.ffn_down.dtype == DType::Q4_0 &&
-            try_launch_gemma4_ffn_q4_0_sm60(rt.cublas, L.ffn_gate, L.ffn_up, L.ffn_down,
-                                            rt.d_norm, rt.d_sub, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
-            // Fused sm_60 Q4_0 FFN (decode: 16-warp gate+up+GeGLU+prep + tiled-smem down; prefill: pure-FP16 HGEMM)
-        } else {
-            if (T_cur < 16 && L.ffn_gate.dtype == DType::Q4_0 && L.ffn_up.dtype == DType::Q4_0) {
-                const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
-                float * ys[2]              = {rt.d_ff_gate, rt.d_ff_up};
-                try_launch_gemma4_linear_multi_q4_0(ws, ys, 2, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-            } else if (T_cur < 16 && L.ffn_gate.dtype == DType::Q4_K && L.ffn_up.dtype == DType::Q4_K) {
-                const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
-                float * ys[2]              = {rt.d_ff_gate, rt.d_ff_up};
-                bool done = false;
-                if (sm == 60) {
-                    done = try_launch_linear_multi_sm60_h2(ws, ys, 2, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-                }
-                if (!done) {
-                    launch_quantize_q8_1(rt.d_norm, rt.d_scratch, H, T_cur, st);
-                    launch_linear_multi_prequant(ws, ys, 2, rt.d_scratch, T_cur, st);
+                    launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_norm, H, T_cur, cfg.rms_eps, st);
+                    if (T_cur < 16 && L.wq.dtype == DType::Q4_0 && L.wk.dtype == DType::Q4_0 &&
+                        (!L.wv.valid() || L.wv.dtype == DType::Q4_0) &&
+                        try_launch_gemma4_linear_multi_q4_0(ws, ys, n_mat, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
+                        if (!L.wv.valid()) {
+                            ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
+                        }
+                    } else if (T_cur < 16 && L.wq.dtype == DType::Q4_K && L.wk.dtype == DType::Q4_K &&
+                        (!L.wv.valid() || L.wv.dtype == DType::Q4_K || (L.wv.dtype == DType::Q6_K && L.wv.is_soa))) {
+                        bool done = false;
+                        if (sm == 60) {
+                            done = try_launch_linear_multi_sm60_h2(ws, ys, n_mat, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        }
+                        if (!done) {
+                            launch_quantize_q8_1(rt.d_norm, rt.d_scratch, H, T_cur, st);
+                            launch_linear_multi_prequant(ws, ys, n_mat, rt.d_scratch, T_cur, st);
+                        }
+                        if (!L.wv.valid()) {
+                            ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
+                        }
+                    } else {
+                        gemma4_linear(rt.cublas, L.wq, rt.d_norm, rt.d_q, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        gemma4_linear(rt.cublas, L.wk, rt.d_norm, rt.d_k, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        if (L.wv.valid()) {
+                            gemma4_linear(rt.cublas, L.wv, rt.d_norm, rt.d_v, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                        } else {
+                            ck(cudaMemcpyAsync(rt.d_v, rt.d_k, static_cast<size_t>(T_cur) * n_kv * hd * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, st), "g4 copy k->v");
+                        }
+                    }
                 }
             } else {
-                gemma4_linear(rt.cublas, L.ffn_gate, rt.d_norm, rt.d_ff_gate, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-                gemma4_linear(rt.cublas, L.ffn_up,   rt.d_norm, rt.d_ff_up,   T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_norm, H, T_cur, cfg.rms_eps, st);
+                gemma4_linear(rt.cublas, L.wq, rt.d_norm, rt.d_q, T_cur, rt.d_scratch, rt.scratch_bytes, st);
             }
-            launch_gemma4_geglu(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T_cur) * L.n_ff, st);
-            gemma4_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            p_end(tm_qkv);
+
+            // 2.2 QK-Norm + Proportional NeoX RoPE + Unweighted V-Norm + KV Write
+            p_begin();
+            const float * d_rfreqs = L.rope_freqs.valid() ? static_cast<const float *>(L.rope_freqs.ptr) : nullptr;
+            launch_gemma4_qkv_norm_rope_kv_write(
+                rt.d_q, rt.d_k, rt.d_v,
+                static_cast<const float *>(L.attn_q_norm.ptr),
+                L.has_kv ? static_cast<const float *>(L.attn_k_norm.ptr) : nullptr,
+                d_rfreqs,
+                L.has_kv ? self->k_cache_[il] : nullptr,
+                L.has_kv ? self->v_cache_[il] : nullptr,
+                cfg.kv_type, rt.d_pos, T_cur, cfg.n_head, n_kv,
+                hd, rdim, kv_cap, cfg.rms_eps, fbase, rscale, L.has_kv, st);
+            p_end(tm_rope);
+
+            // 2.3 Resolve KV cache pointers (own layer or shared kv_source / cross-GPU mirror)
+            const void * kc_ptr = self->k_cache_[L.kv_source];
+            const void * vc_ptr = self->v_cache_[L.kv_source];
+            if (!L.has_kv && self->layers_[L.kv_source].device != rt.device) {
+                for (const auto & m : self->kv_mirrors_) {
+                    if (m.src_layer == L.kv_source && m.dst_dev == rt.device) {
+                        kc_ptr = m.k_buf;
+                        vc_ptr = m.v_buf;
+                        break;
+                    }
+                }
+            }
+
+            // 2.4 Attention (scale = 1.0, SWA or Full)
+            p_begin();
+            launch_gemma4_attn(
+                rt.cublas, rt.d_q, kc_ptr, vc_ptr, cfg.kv_type,
+                rt.d_pos, rt.d_attn_out, rt.d_scratch, rt.scratch_bytes,
+                T_cur, cfg.n_head, n_kv, hd, kv_cap, swa_win, pos_min, pos_max, st);
+            p_end(tm_attn);
+
+            // 2.5 Output projection + Post-Attention RMSNorm + Residual Add
+            p_begin();
+            gemma4_linear(rt.cublas, L.wo, rt.d_attn_out, rt.d_sub, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            launch_gemma4_post_norm_add_scale(
+                rt.d_cur, rt.d_sub, static_cast<const float *>(L.attn_post_norm.ptr),
+                nullptr, rt.d_attn_res, H, T_cur, cfg.rms_eps, st);
+            p_end(tm_wo);
         }
 
-        const float * d_lscale = L.layer_output_scale.valid() ? static_cast<const float *>(L.layer_output_scale.ptr) : nullptr;
-        launch_gemma4_post_norm_add_scale(
-            rt.d_attn_res, rt.d_sub, static_cast<const float *>(L.ffn_post_norm.ptr),
-            (cfg_.n_embd_per_layer > 0) ? nullptr : d_lscale,
-            rt.d_cur, H, T_cur, cfg_.rms_eps, st);
-        p_end(tm_ffn);
+        void run_dense_geglu(const Gemma4LayerWeights & L, float * d_mlp_out, int T_cur) {
+            const auto & cfg = self->cfg_;
+            if (T_cur < 16 && sm == 60 && L.ffn_gate.dtype == DType::Q4_0 && L.ffn_up.dtype == DType::Q4_0 && L.ffn_down.dtype == DType::Q4_0 &&
+                try_launch_gemma4_ffn_q4_0_sm60(rt.cublas, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                                rt.d_attn_res, d_mlp_out, T_cur, rt.d_scratch, rt.scratch_bytes, st,
+                                                static_cast<const float *>(L.ffn_norm.ptr), cfg.rms_eps)) {
+                return;
+            }
+            launch_rmsnorm(rt.d_attn_res, static_cast<const float *>(L.ffn_norm.ptr), rt.d_norm, H, T_cur, cfg.rms_eps, st);
+            if (sm == 60 && L.ffn_gate.dtype == DType::Q4_0 && L.ffn_up.dtype == DType::Q4_0 && L.ffn_down.dtype == DType::Q4_0 &&
+                try_launch_gemma4_ffn_q4_0_sm60(rt.cublas, L.ffn_gate, L.ffn_up, L.ffn_down,
+                                                rt.d_norm, d_mlp_out, T_cur, rt.d_scratch, rt.scratch_bytes, st)) {
+                // Fused sm_60 Q4_0 FFN (prefill: pure-FP16 HGEMM)
+            } else {
+                if (T_cur < 16 && L.ffn_gate.dtype == DType::Q4_0 && L.ffn_up.dtype == DType::Q4_0) {
+                    const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
+                    float * ys[2]              = {rt.d_ff_gate, rt.d_ff_up};
+                    try_launch_gemma4_linear_multi_q4_0(ws, ys, 2, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                } else if (T_cur < 16 && L.ffn_gate.dtype == DType::Q4_K && L.ffn_up.dtype == DType::Q4_K) {
+                    const DeviceTensor * ws[2] = {&L.ffn_gate, &L.ffn_up};
+                    float * ys[2]              = {rt.d_ff_gate, rt.d_ff_up};
+                    bool done = false;
+                    if (sm == 60) {
+                        done = try_launch_linear_multi_sm60_h2(ws, ys, 2, rt.d_norm, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    }
+                    if (!done) {
+                        launch_quantize_q8_1(rt.d_norm, rt.d_scratch, H, T_cur, st);
+                        launch_linear_multi_prequant(ws, ys, 2, rt.d_scratch, T_cur, st);
+                    }
+                } else {
+                    gemma4_linear(rt.cublas, L.ffn_gate, rt.d_norm, rt.d_ff_gate, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                    gemma4_linear(rt.cublas, L.ffn_up,   rt.d_norm, rt.d_ff_up,   T_cur, rt.d_scratch, rt.scratch_bytes, st);
+                }
+                launch_gemma4_geglu(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T_cur) * L.n_ff, st);
+                gemma4_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, d_mlp_out, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            }
+        }
 
-        // 2.7 Per-Layer Embedding (PLE) gating block + Post-PLE RMSNorm + Residual Add + Layer Output Scale
-        if (cfg_.n_embd_per_layer > 0) {
+        void moe_ffn_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            const float * d_lscale = L.layer_output_scale.valid() ? static_cast<const float *>(L.layer_output_scale.ptr) : nullptr;
+            p_begin();
+            const bool can_overlap_dense = (
+                T_cur < 16 && sm == 60 && rt.stream_aux != nullptr && rt.d_scratch_aux != nullptr &&
+                L.ffn_gate.dtype == DType::Q4_0 && L.ffn_up.dtype == DType::Q4_0 && L.ffn_down.dtype == DType::Q4_0);
+            bool dense_overlapped = false;
+            if (can_overlap_dense) {
+                ck(cudaEventRecord(rt.ev_fork, st), "g4 ev_fork");
+                ck(cudaStreamWaitEvent(rt.stream_aux, rt.ev_fork, 0), "g4 wait ev_fork");
+                dense_overlapped = try_launch_gemma4_ffn_q4_0_sm60(
+                    rt.cublas, L.ffn_gate, L.ffn_up, L.ffn_down,
+                    rt.d_attn_res, rt.d_ff_mlp, T_cur, rt.d_scratch_aux, rt.scratch_aux_bytes, rt.stream_aux,
+                    static_cast<const float *>(L.ffn_norm.ptr), cfg.rms_eps);
+                if (dense_overlapped) {
+                    ck(cudaEventRecord(rt.ev_join, rt.stream_aux), "g4 ev_join");
+                }
+            }
+            if (!dense_overlapped) {
+                run_dense_geglu(L, rt.d_ff_mlp, T_cur);
+            }
+
+            if (T_cur < 16 && L.ffn_gate_inp.dtype == DType::F16 && (H & 7) == 0) {
+                launch_gemma4_router_norm_gemv_f16(
+                    rt.d_attn_res, static_cast<const float *>(L.ffn_gate_inp_scale.ptr),
+                    L.ffn_gate_inp, rt.d_router, rt.d_scratch, rt.scratch_bytes,
+                    H, T_cur, cfg.rms_eps, st);
+            } else {
+                launch_gemma4_router_norm_scale(
+                    rt.d_attn_res, static_cast<const float *>(L.ffn_gate_inp_scale.ptr),
+                    rt.d_norm, H, T_cur, cfg.rms_eps, st);
+                gemma4_linear(rt.cublas, L.ffn_gate_inp, rt.d_norm, rt.d_router, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            }
+            const float * d_exp_sc = L.ffn_down_exps_scale.valid()
+                ? static_cast<const float *>(L.ffn_down_exps_scale.ptr) : nullptr;
+            launch_gemma4_route_softmax_scale(
+                rt.d_router, d_exp_sc, rt.d_top_ids, rt.d_top_w,
+                T_cur, cfg.n_expert, cfg.n_expert_used, st);
+
+            const bool fuse_moe_prenorm = (T_cur < 16 && sm == 60 && L.ffn_down_exps.dtype == DType::Q4_0 && L.ffn_down_exps.is_soa);
+            if (!fuse_moe_prenorm) {
+                launch_rmsnorm(rt.d_attn_res, static_cast<const float *>(L.ffn_pre_norm_2.ptr), rt.d_norm, H, T_cur, cfg.rms_eps, st);
+            }
+            DeviceTensor empty_scale{};
+            launch_gemma4_moe_ffn(
+                rt.cublas,
+                L.ffn_gate_up_exps, L.ffn_gate_exps, L.ffn_up_exps,
+                L.ffn_down_exps, empty_scale,
+                fuse_moe_prenorm ? rt.d_attn_res : rt.d_norm,
+                rt.d_top_ids, rt.d_top_w,
+                rt.d_ff_moe, rt.d_scratch, rt.scratch_bytes,
+                T_cur, cfg.n_expert_used, st,
+                fuse_moe_prenorm ? static_cast<const float *>(L.ffn_pre_norm_2.ptr) : nullptr,
+                cfg.rms_eps);
+
+            if (dense_overlapped) {
+                ck(cudaStreamWaitEvent(st, rt.ev_join, 0), "g4 wait ev_join");
+            }
+
+            if ((H & 3) == 0 && static_cast<size_t>(H) * sizeof(float) <= 45056) {
+                launch_gemma4_moe_post_combine(
+                    rt.d_attn_res, rt.d_ff_mlp, rt.d_ff_moe,
+                    static_cast<const float *>(L.ffn_post_norm_1.ptr),
+                    static_cast<const float *>(L.ffn_post_norm_2.ptr),
+                    static_cast<const float *>(L.ffn_post_norm.ptr),
+                    (cfg.n_embd_per_layer > 0) ? nullptr : d_lscale,
+                    rt.d_cur, H, T_cur, cfg.rms_eps, st);
+            } else {
+                launch_rmsnorm(rt.d_ff_mlp, static_cast<const float *>(L.ffn_post_norm_1.ptr), rt.d_ff_mlp, H, T_cur, cfg.rms_eps, st);
+                launch_gemma4_post_norm_add_scale(
+                    rt.d_ff_mlp, rt.d_ff_moe, static_cast<const float *>(L.ffn_post_norm_2.ptr),
+                    nullptr, rt.d_ff_mlp, H, T_cur, cfg.rms_eps, st);
+                launch_gemma4_post_norm_add_scale(
+                    rt.d_attn_res, rt.d_ff_mlp, static_cast<const float *>(L.ffn_post_norm.ptr),
+                    (cfg.n_embd_per_layer > 0) ? nullptr : d_lscale,
+                    rt.d_cur, H, T_cur, cfg.rms_eps, st);
+            }
+            p_end(tm_ffn);
+        }
+
+        void dense_ffn_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            const float * d_lscale = L.layer_output_scale.valid() ? static_cast<const float *>(L.layer_output_scale.ptr) : nullptr;
+            p_begin();
+            run_dense_geglu(L, rt.d_sub, T_cur);
+            launch_gemma4_post_norm_add_scale(
+                rt.d_attn_res, rt.d_sub, static_cast<const float *>(L.ffn_post_norm.ptr),
+                (cfg.n_embd_per_layer > 0) ? nullptr : d_lscale,
+                rt.d_cur, H, T_cur, cfg.rms_eps, st);
+            p_end(tm_ffn);
+        }
+
+        void ple_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            const float * d_lscale = L.layer_output_scale.valid() ? static_cast<const float *>(L.layer_output_scale.ptr) : nullptr;
             p_begin();
             if (T_cur == 1 && L.per_layer_inp_gate.dtype == DType::F16 && L.per_layer_proj.dtype == DType::F16 &&
-                (H & 7) == 0 && (cfg_.n_embd_per_layer & 7) == 0 && cfg_.n_embd_per_layer <= 1024) {
+                (H & 7) == 0 && (cfg.n_embd_per_layer & 7) == 0 && cfg.n_embd_per_layer <= 1024) {
                 launch_gemma4_ple_f16_t1(
                     L.per_layer_inp_gate.ptr, L.per_layer_proj.ptr,
                     rt.d_cur, rt.d_ple, rt.d_ple_gate, rt.d_sub,
-                    H, cfg_.n_embd_per_layer, cfg_.n_layers, il, ple_tok_off, st);
+                    H, cfg.n_embd_per_layer, cfg.n_layers, il, ple_tok_off, st);
             } else {
                 gemma4_linear(rt.cublas, L.per_layer_inp_gate, rt.d_cur, rt.d_ple_gate, T_cur, rt.d_scratch, rt.scratch_bytes, st);
-                launch_gemma4_ple_gate_gelu_mul(rt.d_ple_gate, rt.d_ple, T_cur, cfg_.n_layers, il, cfg_.n_embd_per_layer, ple_tok_off, st);
+                launch_gemma4_ple_gate_gelu_mul(rt.d_ple_gate, rt.d_ple, T_cur, cfg.n_layers, il, cfg.n_embd_per_layer, ple_tok_off, st);
                 gemma4_linear(rt.cublas, L.per_layer_proj, rt.d_ple_gate, rt.d_sub, T_cur, rt.d_scratch, rt.scratch_bytes, st);
             }
             launch_gemma4_post_norm_add_scale(
                 rt.d_cur, rt.d_sub, static_cast<const float *>(L.per_layer_post_norm.ptr),
-                d_lscale, rt.d_cur, H, T_cur, cfg_.rms_eps, st);
+                d_lscale, rt.d_cur, H, T_cur, cfg.rms_eps, st);
             p_end(tm_ple);
         }
 
-        // 2.8 Optional LayerHook (Engram sidecar / diagnostics)
-        if (hook_ && hook_->hooks_layer(il)) {
-            hook_->on_post_layer(il, rt.device, rt.d_cur, T_cur, H, 1, st);
+        void post_layer_scale(int /*il*/, int /*T_cur*/) {
+            // Fused into FFN/PLE post-norm kernel on CUDA.
         }
-    }
+
+        void res_moe_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            if (!L.res_moe_gate_inp.valid()) return;
+            p_begin();
+            // Always recompute pre-FFN RMSNorm into rt.d_norm so Pascal fused FFN/MoE kernels cannot leave rt.d_norm stale.
+            const float * d_pre_norm = static_cast<const float *>(L.is_moe ? L.ffn_pre_norm_2.ptr : L.ffn_norm.ptr);
+            launch_rmsnorm(rt.d_attn_res, d_pre_norm, rt.d_norm, H, T_cur, cfg.rms_eps, st);
+            gemma4_linear(rt.cublas, L.res_moe_gate_inp, rt.d_norm, rt.d_res_router, T_cur, rt.d_scratch, rt.scratch_bytes, st);
+            launch_moe_route_softmax(
+                rt.d_res_router, rt.d_res_top_ids, rt.d_res_top_w,
+                T_cur, cfg.res_moe_n_expert, cfg.res_moe_n_expert_used, true, 1.0f, st);
+            launch_gemma4_moe_ffn(
+                rt.cublas,
+                DeviceTensor{}, L.res_moe_gate_exps, L.res_moe_up_exps,
+                L.res_moe_down_exps, DeviceTensor{},
+                rt.d_norm, rt.d_res_top_ids, rt.d_res_top_w,
+                rt.d_ff_moe, rt.d_scratch, rt.scratch_bytes,
+                T_cur, cfg.res_moe_n_expert_used, st);
+            launch_add_inplace(rt.d_cur, rt.d_ff_moe, static_cast<int64_t>(T_cur) * H, st);
+            p_end(tm_ffn);
+        }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) {
+            hook->on_post_layer(il, rt.device, rt.d_cur, T_cur, H, 1, st);
+        }
+    };
+
+    CudaOps ops{this, rt, st, H, sm, pos_min, pos_max, ple_tok_off, do_prof, pe,
+                tm_qkv, tm_rope, tm_attn, tm_wo, tm_ffn, tm_ple};
+    run_gemma4_layers(ops, cfg_, hook_, rt.layer_start, rt.layer_end, T_cur, prune_prefill, compute_logits);
 
     // 3. Final Output Norm + LM Head + Logit Softcap on last GPU
     if (compute_logits && gi + 1 == runtimes_.size()) {

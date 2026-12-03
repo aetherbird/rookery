@@ -1,48 +1,53 @@
 #pragma once
 
+#include "core/model_interface.h"
 #include "engram/engram_table.h"
 #include "tokenizer/bpe.h"
 
-#ifdef ROOKERY_ENABLE_CUDA
-#include "models/maxwell_moe.h"
-#include <cuda_runtime.h>
-#else
-using cudaStream_t = void *;
-using cudaEvent_t  = void *;
-namespace rookery {
-struct LayerHook {
-    virtual ~LayerHook() = default;
-    virtual bool hooks_layer(int /*layer_idx*/) const { return true; }
-    virtual void on_post_layer(int layer_idx, int device, float * d_inpL, int n_tokens, int n_embd, int hc, cudaStream_t stream) = 0;
-};
-struct MtpStats {
-    int steps    = 0;
-    int accepted = 0;
-    int emitted  = 0;
-};
-} // namespace rookery
-#endif
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace rookery {
 
-// Kernel launchers in engram_kernels.cu
+// Kernel launchers in engram_kernels.cu (GPU)
 void launch_engram_matvec_f32(
     const float * d_x, const float * d_W, float * d_y,
     const EngramRuntimeParams * d_params,
     int T, int M, int K, cudaStream_t stream);
 
+void launch_engram_matvec_f16(
+    const float * d_x, const uint16_t * d_W, float * d_y,
+    const EngramRuntimeParams * d_params,
+    int T, int M, int K, cudaStream_t stream, bool apply_silu = false);
+
 void launch_engram_gated_inject(
     float * d_inpL, const float * d_val, const float * d_key, const float * d_gate_w,
     const EngramRuntimeParams * d_params,
-    int T, int d_host, int hc, float rms_eps, cudaStream_t stream);
+    int T, int d_host, int hc, float rms_eps, cudaStream_t stream, bool channel_gate = false);
 
 void launch_engram_mean_streams(
     const float * d_inpL, float * d_out, int T, int d_host, int hc, cudaStream_t stream);
+
+// Portable CPU Engram kernels in engram_sidecar.cpp (ARM64 NEON vectorized; AVX2/FMA hook point)
+void engram_cpu_sub_mu_e(float * x, const float * mu_e, int T, int d_eng);
+
+void engram_cpu_matvec_f32(
+    const float * x, const float * W, float * y,
+    const EngramRuntimeParams * params,
+    int T, int M, int K);
+
+void engram_cpu_gated_inject(
+    float * inpL, const float * val, const float * key, const float * gate_w,
+    const EngramRuntimeParams * params,
+    int T, int d_host, int hc, float rms_eps);
+
+void engram_cpu_mean_streams(
+    const float * inpL, float * out, int T, int d_host, int hc);
 
 struct EngramProfileStats {
     uint64_t steps             = 0;
@@ -53,6 +58,10 @@ struct EngramProfileStats {
     double   h2d_submit_us     = 0.0;
     double   gpu_hook_us       = 0.0;
     uint64_t gpu_hook_calls    = 0;
+    double   cpu_hook_us       = 0.0;
+    uint64_t cpu_hook_calls    = 0;
+    double   async_wait_us     = 0.0;
+    uint64_t async_steps       = 0;
 };
 
 struct EngramAdapterManifest {
@@ -70,6 +79,8 @@ struct EngramAdapterManifest {
     int         host_hc_mult         = 0;
     float       default_gate_bias    = 0.0f;
     std::string calibration;
+    std::string rkex_id;             // optional .rkex export artifact identity / hash
+    std::string rkim_id;             // optional .rkim import / index artifact identity / hash
 };
 
 // Pure-CPU contract validator for RKAD v3 JSON manifests (also unit-tested without GPU weights).
@@ -85,24 +96,38 @@ EngramAdapterManifest validate_rkad_v3_manifest(
 struct EngramHookSpec {
     int   target_host_layer = 0;    // backbone layer index on host model (e.g. Maxwell 1, 44)
     int   src_engram_layer  = 0;    // index into EngramTable's layers (0..n_layers-1)
-    int   device            = 0;    // GPU owning target_host_layer
+    int   device            = -1;   // GPU owning target_host_layer (>= 0) or CPU host execution (< 0)
     float scale             = 0.0f; // adapter-calibrated base scale (0.0f = permanently disabled hook)
     float default_delta_clip = 0.0f;// optional RKAD v3 per-hook default delta clip ratio (0 = disabled)
+    bool  nonlinear_silu    = false;// RKAD v3 bit 3: apply SiLU between A_v/A_k and B_v/B_k (2-layer MLP bridge)
+    bool  channel_gate      = false;// RKAD v3 bit 4: per-channel sigmoid(h_n*k_n*w + bias) gate instead of scalar
 
-    // Optional RKAD v2/v3 mean-centering vector mu_E[d_engram] subtracted on CPU staging buffer before H2D
+    // Optional RKAD v2/v3 mean-centering vector mu_E[d_engram] subtracted on CPU staging buffer before H2D/matvec
     std::vector<float> h_mu_e;
 
-    // Projection weights on `device`:
+    // Projection weights on `device` (GPU pointers when device >= 0, CPU vectors when device < 0):
     // If rank == 0: dense W_v[d_host, d_engram]
     // If rank >  0: low-rank A_v[rank, d_engram], B_v[d_host, rank]
-    int     rank    = 0;
-    float * d_Av    = nullptr; // W_v (if rank==0) or A_v (if rank>0)
-    float * d_Bv    = nullptr; // nullptr (if rank==0) or B_v (if rank>0)
-    float * d_Ak    = nullptr; // optional key projection for context-dependent gate
-    float * d_Bk    = nullptr;
-    float * d_gatew = nullptr; // optional [hc, d_host]
+    int        rank    = 0;
+    uint16_t * d_Av    = nullptr; // FP16 W_v (if rank==0) or A_v (if rank>0)
+    uint16_t * d_Bv    = nullptr; // FP16 nullptr (if rank==0) or B_v (if rank>0)
+    uint16_t * d_Ak    = nullptr; // FP16 optional key projection for context-dependent gate
+    uint16_t * d_Bk    = nullptr;
+    float *    d_gatew = nullptr; // optional [hc, d_host] (tiny, kept FP32)
 
-    // Fixed-address pinned host + device staging buffers (100% CUDA-Graph compatible!)
+    // CPU-side projection weights & staging/scratch buffers (used whenever device < 0)
+    std::vector<float>               h_Av;
+    std::vector<float>               h_Bv;
+    std::vector<float>               h_Ak;
+    std::vector<float>               h_Bk;
+    std::vector<float>               h_gatew;
+    std::vector<float>               h_engram_cpu; // [T_cap, d_engram]
+    std::vector<EngramRuntimeParams> h_params_cpu; // [T_cap]
+    std::vector<float>               h_mid_cpu;    // [T_cap, max(rank, 1)]
+    std::vector<float>               h_val_cpu;    // [T_cap, d_host]
+    std::vector<float>               h_key_cpu;    // [T_cap, d_host] (if gated)
+
+    // Fixed-address pinned host + device staging buffers (100% CUDA-Graph compatible when device >= 0!)
     float *               h_engram_pin = nullptr; // [max_batch, d_engram]
     float *               d_engram_in  = nullptr; // [max_batch, d_engram]
     EngramRuntimeParams * h_params_pin = nullptr; // [max_batch] per-token runtime controls
@@ -118,6 +143,24 @@ struct EngramHookSpec {
     // Optional CUDA events for stage-by-stage GPU hook profiling (only when gpu_profile_ == true, non-graph)
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_stop  = nullptr;
+
+    bool is_cpu() const { return device < 0; }
+    bool has_gate() const { return !h_Ak.empty() || d_Ak != nullptr; }
+    float * engram_host_buf() { return is_cpu() ? h_engram_cpu.data() : h_engram_pin; }
+    EngramRuntimeParams * params_host_buf() { return is_cpu() ? h_params_cpu.data() : h_params_pin; }
+
+    void ensure_cpu_batch(int T, int d_eng, int d_host) {
+        if (!is_cpu() || T <= 0) return;
+        const size_t need_e = static_cast<size_t>(T) * d_eng;
+        const size_t need_p = static_cast<size_t>(T);
+        const size_t need_m = static_cast<size_t>(T) * std::max(rank, 1);
+        const size_t need_h = static_cast<size_t>(T) * d_host;
+        if (h_engram_cpu.size() < need_e) h_engram_cpu.resize(need_e, 0.0f);
+        if (h_params_cpu.size() < need_p) h_params_cpu.resize(need_p, EngramRuntimeParams{0.0f, 0.0f, 0.0f, 0.0f});
+        if (h_mid_cpu.size()    < need_m) h_mid_cpu.resize(need_m, 0.0f);
+        if (h_val_cpu.size()    < need_h) h_val_cpu.resize(need_h, 0.0f);
+        if (!h_Ak.empty() && h_key_cpu.size() < need_h) h_key_cpu.resize(need_h, 0.0f);
+    }
 };
 
 // Per-sequence isolated rolling tokenizer & boundary-anchored incremental commit cache.
@@ -167,7 +210,7 @@ struct EngramSeqState {
 // pinned-RAM async H2D prefetch, and paired calibration / RKCE tail-CE dumps.
 class EngramSidecar : public LayerHook {
 public:
-    EngramSidecar() = default;
+    EngramSidecar();
     ~EngramSidecar() override;
 
     EngramSidecar(const EngramSidecar &) = delete;
@@ -201,6 +244,12 @@ public:
     void close_tail_ce_dump();
 
     void set_shuffle_salt(uint64_t salt) { table_.set_shuffle_salt(salt); }
+    uint64_t shuffle_salt() const { return table_.shuffle_salt(); }
+    uint64_t adapter_fingerprint() const { return adapter_fingerprint_; }
+    const std::string & adapter_path() const { return adapter_path_; }
+    const std::vector<EngramHookSpec> & hooks() const { return hooks_; }
+    uint64_t artifact_identity_fingerprint() const { return artifact_identity_fingerprint_; }
+    uint64_t hook_layers_fingerprint() const { return hook_layers_fingerprint_; }
     void set_mask_special_tokens(bool enable) { mask_special_tokens_ = enable; }
     bool mask_special_tokens() const { return mask_special_tokens_; }
     bool should_mask_token(int32_t host_tok) const {
@@ -216,8 +265,33 @@ public:
     void set_default_params(const EngramRuntimeParams & p) { default_params_ = p; }
     const EngramRuntimeParams & default_params() const { return default_params_; }
     const EngramTable & table() const { return table_; }
+    EngramTable & mutable_table() { return table_; }
     const EngramAdapterManifest & manifest() const { return manifest_; }
     size_t num_hooks() const { return hooks_.size(); }
+
+    struct EngramHookInfo {
+        int   target_host_layer = -1;
+        int   src_engram_layer  = 0;
+        int   d_eng             = 0;
+        float scale             = 1.0f;
+    };
+    std::vector<EngramHookInfo> hook_infos() const;
+    // Extracts exact centered table embeddings out_e[T * d_eng] and special-token-masked out_scale[T]
+    // for hook `hi` on CPU (0 MiB VRAM), matching prepare_step bit-for-bit.
+    void extract_seq_cpu(const std::vector<int32_t> & host_tokens,
+                         int hi,
+                         std::vector<float> & out_e,
+                         std::vector<float> & out_scale);
+
+    // Async gather-layer overlap controls:
+    // mode: -1 = auto (enabled when NVMe prefetch is active & hooks are at layer >= 1), 0 = off, 1 = force on.
+    // Overridable via ROOKERY_ENGRAM_ASYNC_OVERLAP=0|1.
+    void set_async_overlap_mode(int mode);
+    int  async_overlap_mode() const { return async_overlap_mode_; }
+    // Inform sidecar whether GPU T=1 decode uses CUDA Graphs (default true for safety; ignored on CPU hooks).
+    void set_cuda_graphs_enabled(bool enabled) { cuda_graphs_enabled_ = enabled; }
+    // Wait for any in-flight background gather/H2D job to finish and fold its timing stats.
+    void flush_async();
 
     void release_sequence(int seq_id) { seq_states_.erase(seq_id); }
     void clear_all_sequences() { seq_states_.clear(); }
@@ -228,7 +302,7 @@ public:
     static size_t find_safe_bpe_cut(const std::string & text, size_t min_cut, size_t max_cut, size_t max_uncommitted = 1024);
 
     void set_gpu_profiling(bool enable) { gpu_profile_ = enable; }
-    void reset_profile() { prof_ = EngramProfileStats{}; }
+    void reset_profile() { flush_async(); prof_ = EngramProfileStats{}; }
     const EngramProfileStats & profile() const { return prof_; }
 
     // Verifies that the production incremental boundary-anchored commit cache produces
@@ -272,10 +346,16 @@ public:
     void on_post_layer(int layer_idx, int device, float * d_inpL, int n_tokens, int n_embd, int hc, cudaStream_t stream) override;
 
 private:
+    struct AsyncGatherWorker;
+
     void free_gpu_buffers() noexcept;
     void load_rkad_adapter(const std::string & adapter_path, const std::vector<int> & layer_to_device);
     void init_zero_shot_projection(const std::vector<int> & layer_to_device,
                                    const std::vector<int> & override_host_layers);
+    void execute_hook_gather_and_h2d(size_t hi, int T, uint8_t state, double & gather_us, double & h2d_us);
+    void launch_async_gather(int T);
+    void wait_for_hook_ready(int hi);
+    void fold_async_stats_if_done();
 
     // Advance `st` by `host_tokens` starting at `start_pos` using the incremental commit cache,
     // outputting a compact source token window and per-host-token index inside that window.
@@ -287,18 +367,38 @@ private:
 
     EngramTable             table_;
     const BpeTokenizer *    host_tok_       = nullptr;
+    bool                    same_tokenizer_ = false;
     std::string             host_arch_;
     int                     d_host_         = 0;
     int                     hc_             = 4;
     int                     max_batch_      = 512;
     EngramRuntimeParams     default_params_{};
+    std::string             adapter_path_;
+    uint64_t                adapter_fingerprint_           = 0;
+    uint64_t                artifact_identity_fingerprint_ = 0;
+    uint64_t                hook_layers_fingerprint_       = 0;
     EngramAdapterManifest   manifest_{};
+    std::string             manifest_json_;
     bool                    mask_special_tokens_ = true;
     bool                    gpu_profile_    = false;
     EngramProfileStats      prof_{};
 
     std::vector<EngramHookSpec> hooks_;
     std::vector<int>            layer_to_hook_; // [n_host_layers] -> index into hooks_ or -1
+    std::vector<int>            hook_order_;    // hook indices sorted by ascending target_host_layer
+
+    // Persistent background async gather state (overlaps cold NVMe I/O with layers 0..L-1)
+    int                                  async_overlap_mode_  = -1; // -1=auto, 0=off, 1=on
+    bool                                 cuda_graphs_enabled_ = true;
+    std::unique_ptr<AsyncGatherWorker>   async_worker_;
+    std::unique_ptr<std::atomic<bool>[]> hook_ready_;
+    size_t                               hook_ready_n_        = 0;
+    std::atomic<bool>                    async_job_active_{false};
+    std::vector<uint8_t>                 async_hook_state_; // 0=skip, 1=gpu params_only, 2=full gather+h2d
+    int                                  async_pending_T_     = 0;
+    double                               async_last_gather_us_ = 0.0;
+    double                               async_last_h2d_us_    = 0.0;
+    bool                                 async_stats_pending_  = false;
 
     // Per-sequence rolling tokenizer & incremental commit cache states (isolated by seq_id)
     std::unordered_map<int, EngramSeqState> seq_states_;

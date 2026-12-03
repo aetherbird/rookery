@@ -37,3 +37,6 @@ __pycache__/
 *.nsys-rep
 *.ncu-rep
 .DS_Store
+
+# Local worktrees
+.worktrees/

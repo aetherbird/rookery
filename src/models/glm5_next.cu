@@ -1,4 +1,5 @@
 #include "models/glm5_next.h"
+#include "models/glm5_next_runner.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -27,24 +28,15 @@ T * dev_alloc(int dev, size_t n) {
     return p;
 }
 
-template <typename T>
-std::vector<T> read_num_arr(const ShardedGguf & sg, const std::string & key, size_t n_def, T def_val) {
-    std::vector<T> out(n_def, def_val);
-    if (!sg.has_kv(key)) return out;
-    const auto & kv = sg.kv(key);
-    if (auto * v = std::get_if<std::vector<uint64_t>>(&kv.data)) {
-        out.resize(v->size());
-        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<std::vector<int64_t>>(&kv.data)) {
-        out.resize(v->size());
-        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<std::vector<double>>(&kv.data)) {
-        out.resize(v->size());
-        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<T>((*v)[i]);
-    } else if (auto * v = std::get_if<double>(&kv.data)) {
-        out.assign(n_def, static_cast<T>(*v));
-    }
-    return out;
+template <typename Fn>
+inline void glm5_prof_mark(bool prof, cudaStream_t stream, double & acc, Fn && fn) {
+    if (!prof) { fn(); return; }
+    cudaStreamSynchronize(stream);
+    const auto a = std::chrono::steady_clock::now();
+    fn();
+    cudaStreamSynchronize(stream);
+    const auto b = std::chrono::steady_clock::now();
+    acc += std::chrono::duration<double, std::milli>(b - a).count();
 }
 
 } // namespace
@@ -116,42 +108,7 @@ void Glm5NextModel::load(const std::string & gguf_path,
 
     const auto t0 = std::chrono::steady_clock::now();
     auto sg = ShardedGguf::open(gguf_path);
-    const std::string arch = sg.get_str("general.architecture");
-    if (arch != "glm5-next" && arch != "glm5next") {
-        throw std::runtime_error("Expected glm5-next or glm5next GGUF, got: " + arch);
-    }
-    const std::string pfx = arch + ".";
-
-    cfg_.n_blocks             = static_cast<int>(sg.get_u64(pfx + "block_count", 46));
-    cfg_.n_nextn              = static_cast<int>(sg.get_u64(pfx + "nextn_predict_layers", 1));
-    cfg_.n_layers             = cfg_.n_blocks - cfg_.n_nextn;
-    cfg_.n_dense_lead         = static_cast<int>(sg.get_u64(pfx + "leading_dense_block_count", 3));
-    cfg_.n_embd               = static_cast<int>(sg.get_u64(pfx + "embedding_length", 4096));
-    cfg_.n_ff_dense           = static_cast<int>(sg.get_u64(pfx + "feed_forward_length", 12288));
-    cfg_.n_vocab              = static_cast<int>(sg.get_u64(pfx + "vocab_size", 154880));
-    cfg_.n_head               = static_cast<int>(sg.get_u64(pfx + "attention.head_count", 64));
-    cfg_.kda_head_dim         = static_cast<int>(sg.get_u64(pfx + "kda.head_dim", 128));
-    cfg_.kda_gate_lower_bound = static_cast<float>(sg.get_f64(pfx + "kda.gate_lower_bound", -5.0));
-    cfg_.q_lora_rank          = static_cast<int>(sg.get_u64(pfx + "attention.q_lora_rank", 1536));
-    cfg_.kv_lora_rank         = static_cast<int>(sg.get_u64(pfx + "attention.kv_lora_rank", 512));
-    cfg_.qk_head_dim_mla      = static_cast<int>(sg.get_u64(pfx + "attention.key_length_mla", 256));
-    cfg_.v_head_dim_mla       = static_cast<int>(sg.get_u64(pfx + "attention.value_length_mla", 256));
-    cfg_.n_expert             = static_cast<int>(sg.get_u64(pfx + "expert_count", 288));
-    cfg_.n_expert_used        = static_cast<int>(sg.get_u64(pfx + "expert_used_count", 8));
-    cfg_.n_ff_exp             = static_cast<int>(sg.get_u64(pfx + "expert_feed_forward_length", 2048));
-    cfg_.n_ff_shexp           = static_cast<int>(sg.get_u64(pfx + "expert_shared_feed_forward_length", 2048));
-    cfg_.expert_weights_norm  = sg.get_bool(pfx + "expert_weights_norm", true);
-    cfg_.expert_weights_scale = static_cast<float>(sg.get_f64(pfx + "expert_weights_scale", 2.5));
-    cfg_.hc_mult              = static_cast<int>(sg.get_u64(pfx + "hyper_connection.count", 4));
-    cfg_.hc_sinkhorn_iters    = static_cast<int>(sg.get_u64(pfx + "hyper_connection.sinkhorn_iterations", 20));
-    cfg_.hc_eps               = static_cast<float>(sg.get_f64(pfx + "hyper_connection.epsilon", 1e-6));
-    cfg_.rms_eps              = static_cast<float>(sg.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-5));
-    cfg_.max_ctx              = max_ctx;
-    cfg_.kv_q8_0              = kv_q8_0;
-
-    cfg_.head_count_kv      = read_num_arr<int>(sg, pfx + "attention.head_count_kv", cfg_.n_blocks, 0);
-    cfg_.swiglu_clamp_exp   = read_num_arr<float>(sg, pfx + "swiglu_clamp_exp", cfg_.n_blocks, 0.0f);
-    cfg_.swiglu_clamp_shexp = read_num_arr<float>(sg, pfx + "swiglu_clamp_shexp", cfg_.n_blocks, 0.0f);
+    cfg_ = parse_glm5_config(sg, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16);
 
     const std::string mtp_pfx = "blk." + std::to_string(cfg_.n_layers) + ".";
     has_mtp_ = load_mtp && cfg_.n_nextn >= 1 && (sg.find_tensor(mtp_pfx + "nextn.eh_proj.weight").info != nullptr);
@@ -385,7 +342,7 @@ void Glm5NextModel::load(const std::string & gguf_path,
 
     const auto t1 = std::chrono::steady_clock::now();
     std::printf("Loaded GLM-5.3-Flash (%s, %d backbone layers + mtp=%s, ctx=%d, kv=%s) in %.2f s\n",
-                arch.c_str(), cfg_.n_layers, has_mtp_ ? "on" : "off", cfg_.max_ctx, kv_q8_0 ? "Q8_0" : "F16",
+                sg.get_str("general.architecture").c_str(), cfg_.n_layers, has_mtp_ ? "on" : "off", cfg_.max_ctx, kv_q8_0 ? "Q8_0" : "F16",
                 std::chrono::duration<double>(t1 - t0).count());
     for (const auto & rt : runtimes_) {
         std::printf("  GPU%d: layers [%2d..%2d) (%2d layers), %.2f GiB weights\n",
@@ -502,147 +459,182 @@ void Glm5NextModel::run_gpu_segment(size_t gi, int T, bool run_argmax, bool save
 
     const bool prof = (std::getenv("ROOKERY_PROFILE") != nullptr) && !use_cuda_graphs_;
     double ms_mhc = 0, ms_kda = 0, ms_mla = 0, ms_ffn = 0, ms_head = 0;
-    auto mark = [&](double & acc, auto fn) {
-        if (!prof) { fn(); return; }
-        cudaStreamSynchronize(rt.stream);
-        const auto a = std::chrono::steady_clock::now();
-        fn();
-        cudaStreamSynchronize(rt.stream);
-        const auto b = std::chrono::steady_clock::now();
-        acc += std::chrono::duration<double, std::milli>(b - a).count();
-    };
 
     if (gi == 0) {
         launch_embedding_lookup(tok_embd_, rt.d_tokens, rt.d_inpL, cfg_.n_embd, cfg_.hc_mult, T, rt.stream);
     }
 
-    for (int il = rt.layer_start; il < rt.layer_end; ++il) {
-        const auto & L = layers_[il];
+    struct CudaOps {
+        Glm5NextModel * self;
+        DevRuntime & rt;
+        int hc_dim;
+        int d_inner;
+        float kda_scale;
+        float mla_scale;
+        bool save_kda_snap;
+        int kv_len_max;
+        bool prof;
+        double & ms_mhc;
+        double & ms_kda;
+        double & ms_mla;
+        double & ms_ffn;
 
-        mark(ms_mhc, [&]() {
-            launch_hc_flat_rmsnorm_mix(rt.d_inpL, L.hc_attn_fn, rt.d_mixes, hc_dim, 24, T, cfg_.rms_eps, rt.stream);
-            launch_hc_sinkhorn_pre_rmsnorm(
-                rt.d_inpL, rt.d_mixes,
-                static_cast<const float *>(L.hc_attn_scale.ptr),
-                static_cast<const float *>(L.hc_attn_base.ptr),
-                static_cast<const float *>(L.attn_norm.ptr),
-                rt.d_post, rt.d_comb, rt.d_x_norm,
-                cfg_.n_embd, T, cfg_.hc_sinkhorn_iters, cfg_.hc_eps, cfg_.rms_eps, rt.stream);
-        });
-
-        auto linear_preq = [&](const DeviceTensor & W, const float * d_x, float * d_y) {
-            if (T < 16 && (W.dtype == DType::Q8_0 || is_kquant_dtype(W.dtype))) {
-                launch_linear_prequant(W, rt.d_scratch, d_y, T, rt.stream);
+        void linear_preq(const DeviceTensor & W, const float * d_x, float * d_y, int T_cur) {
+            if (T_cur < 16 && (W.dtype == DType::Q8_0 || is_kquant_dtype(W.dtype))) {
+                launch_linear_prequant(W, rt.d_scratch, d_y, T_cur, rt.stream);
             } else {
-                launch_linear(rt.cublas, W, d_x, d_y, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                launch_linear(rt.cublas, W, d_x, d_y, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
             }
-        };
+        }
 
-        if (L.is_kda) {
-            mark(ms_kda, [&]() {
-                if (T < 16) launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, cfg_.n_embd, T, rt.stream);
-                linear_preq(L.wq,       rt.d_x_norm, rt.d_kda_q);
-                linear_preq(L.wk,       rt.d_x_norm, rt.d_kda_k);
-                linear_preq(L.wv,       rt.d_x_norm, rt.d_kda_v);
-                linear_preq(L.ssm_f_a,  rt.d_x_norm, rt.d_kda_fa);
-                linear_preq(L.ssm_beta, rt.d_x_norm, rt.d_kda_beta);
-                linear_preq(L.ssm_g_a,  rt.d_x_norm, rt.d_mla_kv);
+        bool is_kda(int il) const {
+            return self->layers_[il].is_kda;
+        }
 
-                float * cq_snap = (save_kda_snap && has_mtp_) ? kda_conv_q_snap_[il] : nullptr;
-                float * ck_snap = (save_kda_snap && has_mtp_) ? kda_conv_k_snap_[il] : nullptr;
-                float * cv_snap = (save_kda_snap && has_mtp_) ? kda_conv_v_snap_[il] : nullptr;
-                float * st_snap = (save_kda_snap && has_mtp_) ? kda_state_snap_[il]  : nullptr;
-
-                launch_ssm_conv1d_silu(rt.d_kda_q, static_cast<const float *>(L.ssm_conv_q.ptr), kda_conv_q_[il], rt.d_kda_qc, T, d_inner, rt.stream, cq_snap);
-                launch_ssm_conv1d_silu(rt.d_kda_k, static_cast<const float *>(L.ssm_conv_k.ptr), kda_conv_k_[il], rt.d_kda_kc, T, d_inner, rt.stream, ck_snap);
-                launch_ssm_conv1d_silu(rt.d_kda_v, static_cast<const float *>(L.ssm_conv_v.ptr), kda_conv_v_[il], rt.d_kda_vc, T, d_inner, rt.stream, cv_snap);
-
-                launch_l2_norm_d128(rt.d_kda_qc, T, cfg_.n_head, 1e-6f, rt.stream);
-                launch_l2_norm_d128(rt.d_kda_kc, T, cfg_.n_head, 1e-6f, rt.stream);
-
-                launch_linear(rt.cublas, L.ssm_f_b, rt.d_kda_fa, rt.d_kda_g, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                launch_kda_gate_and_beta(
-                    rt.d_kda_g, static_cast<const float *>(L.ssm_dt_bias.ptr),
-                    static_cast<const float *>(L.ssm_a.ptr), rt.d_kda_beta,
-                    cfg_.kda_gate_lower_bound, T, cfg_.n_head, cfg_.kda_head_dim, rt.stream);
-
-                launch_gated_delta_net_d128(
-                    rt.d_kda_qc, rt.d_kda_kc, rt.d_kda_vc, rt.d_kda_g, rt.d_kda_beta,
-                    kda_state_[il], rt.d_kda_out, T, cfg_.n_head, kda_scale, true, rt.stream, st_snap);
-
-                launch_linear(rt.cublas, L.ssm_g_b, rt.d_mla_kv, rt.d_kda_gate, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                launch_rms_norm_sigmoid_gate_d128(rt.d_kda_out, static_cast<const float *>(L.ssm_norm.ptr),
-                                                  rt.d_kda_gate, T, cfg_.n_head, cfg_.rms_eps, rt.stream);
-                launch_linear(rt.cublas, L.wo, rt.d_kda_out, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-            });
-        } else {
-            mark(ms_mla, [&]() {
-                if (T < 16) launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, cfg_.n_embd, T, rt.stream);
-                linear_preq(L.wq_a,      rt.d_x_norm, rt.d_mla_qr);
-                linear_preq(L.wkv_a_mqa, rt.d_x_norm, rt.d_mla_kv);
-                launch_rmsnorm(rt.d_mla_qr, static_cast<const float *>(L.attn_q_a_norm.ptr), rt.d_mla_qr, cfg_.q_lora_rank, T, cfg_.rms_eps, rt.stream);
-                launch_linear(rt.cublas, L.wq_b, rt.d_mla_qr, rt.d_mla_q, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-                launch_rmsnorm(rt.d_mla_kv, static_cast<const float *>(L.attn_kv_a_norm.ptr), rt.d_mla_kv, cfg_.kv_lora_rank, T, cfg_.rms_eps, rt.stream);
-
-                launch_mla_kv_write(rt.d_mla_kv, mla_kv_cache_[il], cfg_.kv_q8_0, rt.d_pos, T, cfg_.kv_lora_rank, rt.stream);
-
-                launch_batched_head_proj_q8_0(L.wk_b, rt.d_mla_q, rt.d_mla_qabs, T, rt.stream, rt.cublas, rt.d_scratch, rt.scratch_bytes);
-                launch_mla_attn_d512(rt.d_mla_qabs, mla_kv_cache_[il], cfg_.kv_q8_0,
-                                     rt.d_pos, rt.d_mla_olat, rt.d_scratch, T, cfg_.n_head, mla_scale, rt.stream,
-                                     rt.cublas, rt.scratch_bytes, kv_len_max);
-                launch_batched_head_proj_q8_0(L.wv_b, rt.d_mla_olat, rt.d_mla_o, T, rt.stream, rt.cublas, rt.d_scratch, rt.scratch_bytes);
-                launch_linear(rt.cublas, L.wo, rt.d_mla_o, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+        void mhc_pre_attn(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            glm5_prof_mark(prof, rt.stream, ms_mhc, [&]() {
+                launch_hc_flat_rmsnorm_mix(rt.d_inpL, L.hc_attn_fn, rt.d_mixes, hc_dim, 24, T_cur, cfg.rms_eps, rt.stream);
+                launch_hc_sinkhorn_pre_rmsnorm(
+                    rt.d_inpL, rt.d_mixes,
+                    static_cast<const float *>(L.hc_attn_scale.ptr),
+                    static_cast<const float *>(L.hc_attn_base.ptr),
+                    static_cast<const float *>(L.attn_norm.ptr),
+                    rt.d_post, rt.d_comb, rt.d_x_norm,
+                    cfg.n_embd, T_cur, cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_eps, rt.stream);
             });
         }
 
-        mark(ms_mhc, [&]() {
-            launch_hc_post(rt.d_sub_out, rt.d_inpL, rt.d_post, rt.d_comb, rt.d_inpL_alt, cfg_.n_embd, T, rt.stream);
-            launch_hc_flat_rmsnorm_mix(rt.d_inpL_alt, L.hc_ffn_fn, rt.d_mixes, hc_dim, 24, T, cfg_.rms_eps, rt.stream);
-            launch_hc_sinkhorn_pre_rmsnorm(
-                rt.d_inpL_alt, rt.d_mixes,
-                static_cast<const float *>(L.hc_ffn_scale.ptr),
-                static_cast<const float *>(L.hc_ffn_base.ptr),
-                static_cast<const float *>(L.ffn_norm.ptr),
-                rt.d_post, rt.d_comb, rt.d_x_norm,
-                cfg_.n_embd, T, cfg_.hc_sinkhorn_iters, cfg_.hc_eps, cfg_.rms_eps, rt.stream);
-        });
+        void kda_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            glm5_prof_mark(prof, rt.stream, ms_kda, [&]() {
+                if (T_cur < 16) launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, cfg.n_embd, T_cur, rt.stream);
+                linear_preq(L.wq,       rt.d_x_norm, rt.d_kda_q,    T_cur);
+                linear_preq(L.wk,       rt.d_x_norm, rt.d_kda_k,    T_cur);
+                linear_preq(L.wv,       rt.d_x_norm, rt.d_kda_v,    T_cur);
+                linear_preq(L.ssm_f_a,  rt.d_x_norm, rt.d_kda_fa,   T_cur);
+                linear_preq(L.ssm_beta, rt.d_x_norm, rt.d_kda_beta, T_cur);
+                linear_preq(L.ssm_g_a,  rt.d_x_norm, rt.d_mla_kv,   T_cur);
 
-        mark(ms_ffn, [&]() {
-            if (il < cfg_.n_dense_lead) {
-                if (T < 16) launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, cfg_.n_embd, T, rt.stream);
-                linear_preq(L.ffn_gate, rt.d_x_norm, rt.d_ffn_g);
-                linear_preq(L.ffn_up,   rt.d_x_norm, rt.d_ffn_u);
-                launch_silu_mul(rt.d_ffn_g, rt.d_ffn_u, rt.d_ffn_g, static_cast<int64_t>(T) * cfg_.n_ff_dense, rt.stream);
-                launch_linear(rt.cublas, L.ffn_down, rt.d_ffn_g, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
-            } else {
-                launch_linear(rt.cublas, L.ffn_gate_inp, rt.d_x_norm, rt.d_router, T, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                float * cq_snap = (save_kda_snap && self->has_mtp_) ? self->kda_conv_q_snap_[il] : nullptr;
+                float * ck_snap = (save_kda_snap && self->has_mtp_) ? self->kda_conv_k_snap_[il] : nullptr;
+                float * cv_snap = (save_kda_snap && self->has_mtp_) ? self->kda_conv_v_snap_[il] : nullptr;
+                float * st_snap = (save_kda_snap && self->has_mtp_) ? self->kda_state_snap_[il]  : nullptr;
+
+                launch_ssm_conv1d_silu(rt.d_kda_q, static_cast<const float *>(L.ssm_conv_q.ptr), self->kda_conv_q_[il], rt.d_kda_qc, T_cur, d_inner, rt.stream, cq_snap);
+                launch_ssm_conv1d_silu(rt.d_kda_k, static_cast<const float *>(L.ssm_conv_k.ptr), self->kda_conv_k_[il], rt.d_kda_kc, T_cur, d_inner, rt.stream, ck_snap);
+                launch_ssm_conv1d_silu(rt.d_kda_v, static_cast<const float *>(L.ssm_conv_v.ptr), self->kda_conv_v_[il], rt.d_kda_vc, T_cur, d_inner, rt.stream, cv_snap);
+
+                launch_l2_norm_d128(rt.d_kda_qc, T_cur, cfg.n_head, 1e-6f, rt.stream);
+                launch_l2_norm_d128(rt.d_kda_kc, T_cur, cfg.n_head, 1e-6f, rt.stream);
+
+                launch_linear(rt.cublas, L.ssm_f_b, rt.d_kda_fa, rt.d_kda_g, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                launch_kda_gate_and_beta(
+                    rt.d_kda_g, static_cast<const float *>(L.ssm_dt_bias.ptr),
+                    static_cast<const float *>(L.ssm_a.ptr), rt.d_kda_beta,
+                    cfg.kda_gate_lower_bound, T_cur, cfg.n_head, cfg.kda_head_dim, rt.stream);
+
+                launch_gated_delta_net_d128(
+                    rt.d_kda_qc, rt.d_kda_kc, rt.d_kda_vc, rt.d_kda_g, rt.d_kda_beta,
+                    self->kda_state_[il], rt.d_kda_out, T_cur, cfg.n_head, kda_scale, true, rt.stream, st_snap);
+
+                launch_linear(rt.cublas, L.ssm_g_b, rt.d_mla_kv, rt.d_kda_gate, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                launch_rms_norm_sigmoid_gate_d128(rt.d_kda_out, static_cast<const float *>(L.ssm_norm.ptr),
+                                                  rt.d_kda_gate, T_cur, cfg.n_head, cfg.rms_eps, rt.stream);
+                launch_linear(rt.cublas, L.wo, rt.d_kda_out, rt.d_sub_out, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
+            });
+        }
+
+        void mla_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            glm5_prof_mark(prof, rt.stream, ms_mla, [&]() {
+                if (T_cur < 16) launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, cfg.n_embd, T_cur, rt.stream);
+                linear_preq(L.wq_a,      rt.d_x_norm, rt.d_mla_qr, T_cur);
+                linear_preq(L.wkv_a_mqa, rt.d_x_norm, rt.d_mla_kv, T_cur);
+                launch_rmsnorm(rt.d_mla_qr, static_cast<const float *>(L.attn_q_a_norm.ptr), rt.d_mla_qr, cfg.q_lora_rank, T_cur, cfg.rms_eps, rt.stream);
+                launch_linear(rt.cublas, L.wq_b, rt.d_mla_qr, rt.d_mla_q, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
+                launch_rmsnorm(rt.d_mla_kv, static_cast<const float *>(L.attn_kv_a_norm.ptr), rt.d_mla_kv, cfg.kv_lora_rank, T_cur, cfg.rms_eps, rt.stream);
+
+                launch_mla_kv_write(rt.d_mla_kv, self->mla_kv_cache_[il], cfg.kv_q8_0, rt.d_pos, T_cur, cfg.kv_lora_rank, rt.stream);
+
+                launch_batched_head_proj_q8_0(L.wk_b, rt.d_mla_q, rt.d_mla_qabs, T_cur, rt.stream, rt.cublas, rt.d_scratch, rt.scratch_bytes);
+                launch_mla_attn_d512(rt.d_mla_qabs, self->mla_kv_cache_[il], cfg.kv_q8_0,
+                                     rt.d_pos, rt.d_mla_olat, rt.d_scratch, T_cur, cfg.n_head, mla_scale, rt.stream,
+                                     rt.cublas, rt.scratch_bytes, kv_len_max);
+                launch_batched_head_proj_q8_0(L.wv_b, rt.d_mla_olat, rt.d_mla_o, T_cur, rt.stream, rt.cublas, rt.d_scratch, rt.scratch_bytes);
+                launch_linear(rt.cublas, L.wo, rt.d_mla_o, rt.d_sub_out, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
+            });
+        }
+
+        void mhc_post_attn_pre_ffn(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            glm5_prof_mark(prof, rt.stream, ms_mhc, [&]() {
+                launch_hc_post(rt.d_sub_out, rt.d_inpL, rt.d_post, rt.d_comb, rt.d_inpL_alt, cfg.n_embd, T_cur, rt.stream);
+                launch_hc_flat_rmsnorm_mix(rt.d_inpL_alt, L.hc_ffn_fn, rt.d_mixes, hc_dim, 24, T_cur, cfg.rms_eps, rt.stream);
+                launch_hc_sinkhorn_pre_rmsnorm(
+                    rt.d_inpL_alt, rt.d_mixes,
+                    static_cast<const float *>(L.hc_ffn_scale.ptr),
+                    static_cast<const float *>(L.hc_ffn_base.ptr),
+                    static_cast<const float *>(L.ffn_norm.ptr),
+                    rt.d_post, rt.d_comb, rt.d_x_norm,
+                    cfg.n_embd, T_cur, cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_eps, rt.stream);
+            });
+        }
+
+        void dense_ffn_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            glm5_prof_mark(prof, rt.stream, ms_ffn, [&]() {
+                if (T_cur < 16) launch_quantize_q8_1(rt.d_x_norm, rt.d_scratch, cfg.n_embd, T_cur, rt.stream);
+                linear_preq(L.ffn_gate, rt.d_x_norm, rt.d_ffn_g, T_cur);
+                linear_preq(L.ffn_up,   rt.d_x_norm, rt.d_ffn_u, T_cur);
+                launch_silu_mul(rt.d_ffn_g, rt.d_ffn_u, rt.d_ffn_g, static_cast<int64_t>(T_cur) * cfg.n_ff_dense, rt.stream);
+                launch_linear(rt.cublas, L.ffn_down, rt.d_ffn_g, rt.d_sub_out, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
+            });
+        }
+
+        void moe_ffn_block(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            glm5_prof_mark(prof, rt.stream, ms_ffn, [&]() {
+                launch_linear(rt.cublas, L.ffn_gate_inp, rt.d_x_norm, rt.d_router, T_cur, rt.d_scratch, rt.scratch_bytes, rt.stream);
                 launch_moe_route_sigmoid(
                     rt.d_router, static_cast<const float *>(L.ffn_exp_probs_b.ptr),
                     rt.d_top_ids, rt.d_top_w,
-                    T, cfg_.n_expert, cfg_.n_expert_used, cfg_.expert_weights_norm, cfg_.expert_weights_scale, rt.stream);
-                const float c_exp = (il < static_cast<int>(cfg_.swiglu_clamp_exp.size())) ? cfg_.swiglu_clamp_exp[il] : 0.0f;
-                const float c_sh  = (il < static_cast<int>(cfg_.swiglu_clamp_shexp.size())) ? cfg_.swiglu_clamp_shexp[il] : 0.0f;
+                    T_cur, cfg.n_expert, cfg.n_expert_used, cfg.expert_weights_norm, cfg.expert_weights_scale, rt.stream);
+                const float c_exp = (il < static_cast<int>(cfg.swiglu_clamp_exp.size())) ? cfg.swiglu_clamp_exp[il] : 0.0f;
+                const float c_sh  = (il < static_cast<int>(cfg.swiglu_clamp_shexp.size())) ? cfg.swiglu_clamp_shexp[il] : 0.0f;
                 launch_moe_ffn_kquant_with_shared(
                     rt.cublas,
                     L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
                     L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
                     rt.d_x_norm, rt.d_top_ids, rt.d_top_w, rt.d_sub_out,
-                    rt.d_scratch, rt.scratch_bytes, T, cfg_.n_expert_used, c_exp, c_sh, rt.stream);
-            }
-        });
-
-        mark(ms_mhc, [&]() {
-            launch_hc_post(rt.d_sub_out, rt.d_inpL_alt, rt.d_post, rt.d_comb, rt.d_inpL, cfg_.n_embd, T, rt.stream);
-        });
-
-        if (hook_ != nullptr && hook_->hooks_layer(il)) {
-            hook_->on_post_layer(il, rt.device, rt.d_inpL, T, cfg_.n_embd, cfg_.hc_mult, rt.stream);
+                    rt.d_scratch, rt.scratch_bytes, T_cur, cfg.n_expert_used, c_exp, c_sh, rt.stream);
+            });
         }
-    }
+
+        void mhc_post_ffn(int /*il*/, int T_cur) {
+            glm5_prof_mark(prof, rt.stream, ms_mhc, [&]() {
+                launch_hc_post(rt.d_sub_out, rt.d_inpL_alt, rt.d_post, rt.d_comb, rt.d_inpL, self->cfg_.n_embd, T_cur, rt.stream);
+            });
+        }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) {
+            hook->on_post_layer(il, rt.device, rt.d_inpL, T_cur, self->cfg_.n_embd, self->cfg_.hc_mult, rt.stream);
+        }
+    };
+
+    CudaOps ops{this, rt, hc_dim, d_inner, kda_scale, mla_scale, save_kda_snap, kv_len_max,
+                prof, ms_mhc, ms_kda, ms_mla, ms_ffn};
+    run_glm5_layers(ops, cfg_, hook_, rt.layer_start, rt.layer_end, T);
 
     // Final head on last GPU: unweighted mean across hc=4 streams -> RMSNorm -> output.weight
     if (gi + 1 == runtimes_.size()) {
-        mark(ms_head, [&]() {
+        glm5_prof_mark(prof, rt.stream, ms_head, [&]() {
             if (has_mtp_) {
                 // Save post-output_norm h_nextn for ALL T tokens for blk.45 MTP!
                 launch_hc_mean_rmsnorm(rt.d_inpL, static_cast<const float *>(output_norm_.ptr),
@@ -742,6 +734,8 @@ void Glm5NextModel::run_mtp_layer(int T, bool run_argmax, int kv_len_max) {
 }
 
 void Glm5NextModel::capture_decode_graphs() {
+    invalidate_graphs();
+    if (!use_cuda_graphs_ || hook_ != nullptr) return;
     auto capture_one = [](int dev, cudaStream_t stream, auto body) -> cudaGraphExec_t {
         cuda_ok(cudaSetDevice(dev), "glm5 cap setDevice");
         cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "glm5 begin cap");

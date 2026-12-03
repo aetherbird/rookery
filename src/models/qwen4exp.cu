@@ -1,4 +1,5 @@
 #include "models/qwen4exp.h"
+#include "models/qwen4exp_runner.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -27,42 +28,6 @@ T * dev_alloc(int dev, size_t count) {
     T * ptr = nullptr;
     cuda_ok(cudaMalloc(&ptr, count * sizeof(T)), "qwen4 cudaMalloc");
     return ptr;
-}
-
-inline float fp16_bits_to_f32(uint16_t h) {
-    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
-            mant &= 0x03FFu;
-            bits = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out;
-    std::memcpy(&out, &bits, sizeof(float));
-    return out;
-}
-
-std::vector<uint64_t> get_u64_vec(const ShardedGguf & sg, const std::string & key) {
-    std::vector<uint64_t> out;
-    if (!sg.has_kv(key)) return out;
-    const auto & v = sg.kv(key);
-    if (auto * a = std::get_if<std::vector<uint64_t>>(&v.data)) return *a;
-    if (auto * a = std::get_if<std::vector<int64_t>>(&v.data)) {
-        out.reserve(a->size());
-        for (int64_t x : *a) out.push_back(static_cast<uint64_t>(x));
-    }
-    return out;
 }
 
 } // namespace
@@ -147,82 +112,7 @@ void Qwen4ExpModel::load(const std::string & gguf_path,
     const auto t0 = std::chrono::steady_clock::now();
     sg_ = ShardedGguf::open(gguf_path);
     const std::string arch = sg_.get_str("general.architecture", "qwen4exp");
-    const std::string pfx  = arch + ".";
-
-    cfg_.n_layers             = static_cast<int>(sg_.get_u64(pfx + "block_count", 48));
-    cfg_.n_embd               = static_cast<int>(sg_.get_u64(pfx + "embedding_length", 2560));
-    cfg_.n_head               = static_cast<int>(sg_.get_u64(pfx + "attention.head_count", 24));
-    cfg_.n_head_kv            = static_cast<int>(sg_.get_u64(pfx + "attention.head_count_kv", 2));
-    cfg_.head_dim             = static_cast<int>(sg_.get_u64(pfx + "attention.key_length", 256));
-    cfg_.rope_dim             = static_cast<int>(sg_.get_u64(pfx + "rope.dimension_count", 64));
-    cfg_.rope_freq_base       = static_cast<float>(sg_.get_f64(pfx + "rope.freq_base", 10000000.0));
-    cfg_.rms_eps              = static_cast<float>(sg_.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-6));
-
-    cfg_.ssm_d_conv           = static_cast<int>(sg_.get_u64(pfx + "ssm.conv_kernel", 4));
-    cfg_.ssm_d_state          = static_cast<int>(sg_.get_u64(pfx + "ssm.state_size", 128));
-    cfg_.ssm_n_group          = static_cast<int>(sg_.get_u64(pfx + "ssm.group_count", 16));
-    cfg_.ssm_dt_rank          = static_cast<int>(sg_.get_u64(pfx + "ssm.time_step_rank", 48));
-    cfg_.ssm_d_inner          = static_cast<int>(sg_.get_u64(pfx + "ssm.inner_size", 6144));
-    cfg_.full_attn_interval   = static_cast<int>(sg_.get_u64(pfx + "full_attention_interval", 4));
-
-    cfg_.n_expert             = static_cast<int>(sg_.get_u64(pfx + "expert_count", 512));
-    cfg_.n_expert_used        = static_cast<int>(sg_.get_u64(pfx + "expert_used_count", 10));
-    cfg_.n_ff_exp             = static_cast<int>(sg_.get_u64(pfx + "expert_feed_forward_length", 640));
-    cfg_.n_ff_shexp           = static_cast<int>(sg_.get_u64(pfx + "expert_shared_feed_forward_length", 640));
-    cfg_.expert_weights_scale = static_cast<float>(sg_.get_f64(pfx + "expert_weights_scale", 1.0));
-
-    cfg_.hc_mult              = static_cast<int>(sg_.get_u64(pfx + "hyper_connection.count", 4));
-    cfg_.hc_low_rank          = static_cast<int>(sg_.get_u64(pfx + "hyper_connection.low_rank", 320));
-
-    cfg_.idx_n_head           = static_cast<int>(sg_.get_u64(pfx + "attention.indexer.head_count", 4));
-    cfg_.idx_head_dim         = static_cast<int>(sg_.get_u64(pfx + "attention.indexer.key_length", 128));
-    cfg_.idx_top_k            = static_cast<int>(sg_.get_u64(pfx + "attention.indexer.top_k", 2048));
-    cfg_.idx_kpool            = 4;
-    const auto cr = get_u64_vec(sg_, pfx + "attention.compress_ratios");
-    for (uint64_t r : cr) if (r > 0) { cfg_.idx_kpool = static_cast<int>(r); break; }
-
-    cfg_.ple_ngram_size       = static_cast<int>(sg_.get_u64(pfx + "ple.ngram_size", 3));
-    cfg_.ple_heads_per_ngram  = static_cast<int>(sg_.get_u64(pfx + "ple.heads_per_ngram", 8));
-    cfg_.ple_n_heads          = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
-    cfg_.ple_head_dim         = static_cast<int>(sg_.get_u64(pfx + "embedding_length_per_layer_input", 160));
-    cfg_.ple_conv_kernel      = static_cast<int>(sg_.get_u64(pfx + "ple.conv_kernel", 4));
-    cfg_.ple_eos_token_id     = static_cast<int32_t>(sg_.get_u64(pfx + "ple.eos_token_id", 248044));
-    cfg_.ple_multipliers      = get_u64_vec(sg_, pfx + "ple.layer_multipliers");
-    cfg_.ple_head_offsets     = get_u64_vec(sg_, pfx + "ple.head_offsets");
-    cfg_.ple_head_vocab_sizes = get_u64_vec(sg_, pfx + "ple.head_vocab_sizes");
-
-    cfg_.max_ctx              = max_ctx;
-    cfg_.kv_q8_0              = kv_q8_0;
-
-    auto emb_loc = sg_.find_tensor("token_embd.weight");
-    if (!emb_loc.info) throw std::runtime_error("token_embd.weight missing");
-    cfg_.n_vocab = static_cast<int>(emb_loc.info->ne[1]);
-
-    // Map per_layer_token_embd.weight directly in host RAM (ZERO GPU VRAM!)
-    auto ple_loc = sg_.find_tensor("per_layer_token_embd.weight");
-    if (ple_loc.info) {
-        if (ple_loc.info->dtype != DType::Q8_0) {
-            throw std::runtime_error("Qwen4ExpModel: per_layer_token_embd.weight must be Q8_0");
-        }
-        ple_tbl_bytes_ = static_cast<const uint8_t *>(ple_loc.data());
-        ple_row_bytes_ = static_cast<size_t>(cfg_.ple_head_dim / 32) * sizeof(BlockQ8_0);
-        auto ple_sc = sg_.find_tensor("per_layer_token_embd.scale");
-        if (ple_sc.info) {
-            std::memcpy(&ple_scale_, ple_sc.data(), sizeof(float));
-        }
-    }
-
-    cfg_.is_recr.assign(cfg_.n_layers, false);
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
-        cfg_.is_recr[il] = (sg_.find_tensor(p + "ssm_conv1d.weight").info != nullptr);
-    }
-
-    cfg_.is_ple.assign(cfg_.n_layers, false);
-    const auto ple_layers = get_u64_vec(sg_, pfx + "ple.layers");
-    for (uint64_t l : ple_layers) {
-        if (l < static_cast<uint64_t>(cfg_.n_layers)) cfg_.is_ple[l] = true;
-    }
+    cfg_ = parse_qwen4exp_config(sg_, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16, &ple_tbl_);
 
     // Partition layers across GPUs proportional to split_weights
     std::vector<float> sw = split_weights;
@@ -377,16 +267,16 @@ void Qwen4ExpModel::load(const std::string & gguf_path,
     pool_.release_staging();
 
     // Pre-warm mmap'd host-RAM PLE n-gram table sequentially into OS page cache so decode has ZERO disk page faults!
-    if (ple_tbl_bytes_ && ple_row_bytes_ > 0) {
+    if (ple_tbl_.valid() && ple_tbl_.row_bytes > 0) {
         auto ple_loc = sg_.find_tensor("per_layer_token_embd.weight");
         if (ple_loc.info && ple_loc.info->nbytes > 0) {
             const size_t total_b = ple_loc.info->nbytes;
-            const uintptr_t page_start = reinterpret_cast<uintptr_t>(ple_tbl_bytes_) & ~uintptr_t(4095);
-            const size_t page_len = (reinterpret_cast<uintptr_t>(ple_tbl_bytes_) - page_start) + total_b;
+            const uintptr_t page_start = reinterpret_cast<uintptr_t>(ple_tbl_.bytes) & ~uintptr_t(4095);
+            const size_t page_len = (reinterpret_cast<uintptr_t>(ple_tbl_.bytes) - page_start) + total_b;
             madvise(reinterpret_cast<void *>(page_start), page_len, MADV_SEQUENTIAL);
             volatile uint64_t sink = 0;
             uint64_t acc = 0;
-            for (size_t off = 0; off < total_b; off += 4096) acc += ple_tbl_bytes_[off];
+            for (size_t off = 0; off < total_b; off += 4096) acc += ple_tbl_.bytes[off];
             sink = acc;
             (void)sink;
             madvise(reinterpret_cast<void *>(page_start), page_len, MADV_RANDOM);
@@ -465,7 +355,7 @@ void Qwen4ExpModel::load(const std::string & gguf_path,
     const auto t1 = std::chrono::steady_clock::now();
     std::printf("[Qwen4Exp] Loaded %s (%d layers, hc=%d, QSA top_k=%d, PLE host-RAM=%s) in %.2f s across %zu GPU(s):",
                 arch.c_str(), cfg_.n_layers, cfg_.hc_mult, cfg_.idx_top_k,
-                ple_tbl_bytes_ ? "mmap-Q8_0" : "none",
+                ple_tbl_.valid() ? (std::string("mmap-") + dtype_traits(ple_tbl_.dtype).name).c_str() : "none",
                 std::chrono::duration<double>(t1 - t0).count(), runtimes_.size());
     for (const auto & rt : runtimes_) {
         std::printf(" GPU%d[%d..%d](%.2f GiB)", rt.device, rt.layer_start, rt.layer_end - 1,
@@ -541,55 +431,7 @@ void Qwen4ExpModel::restore_checkpoint(const StateCheckpoint & cp) {
 }
 
 void Qwen4ExpModel::compute_ple_host(const int32_t * tokens, const int32_t * positions, int T, std::vector<float> & out_emb) {
-    if (!ple_tbl_bytes_) return;
-    const int n_gram   = cfg_.ple_ngram_size;
-    const int n_heads  = cfg_.ple_n_heads;
-    const int per_gram = cfg_.ple_heads_per_ngram;
-    const int hdim     = cfg_.ple_head_dim;
-    const int n_blks   = hdim / 32;
-    const int32_t eos  = cfg_.ple_eos_token_id;
-    const int emb_dim  = n_heads * hdim;
-
-    out_emb.resize(static_cast<size_t>(T) * emb_dim);
-
-    // Record tokens into history first so within-batch predecessors are visible (matches llama.cpp!)
-    for (int i = 0; i < T; ++i) {
-        const int p = positions[i];
-        if (p >= 0 && p < cfg_.max_ctx) token_history_[p] = tokens[i];
-    }
-
-    int64_t ctx[8];
-    for (int i = 0; i < T; ++i) {
-        const int p = positions[i];
-        ctx[0] = tokens[i];
-        bool cut = false;
-        for (int s = 1; s < n_gram; ++s) {
-            const int32_t t = (cut || p - s < 0 || p - s >= cfg_.max_ctx) ? -1 : token_history_[p - s];
-            cut = cut || (t < 0) || (t == eos);
-            ctx[s] = cut ? eos : t;
-        }
-
-        float * dst_tok = out_emb.data() + static_cast<size_t>(i) * emb_dim;
-        for (int n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = static_cast<uint64_t>(ctx[0]) * cfg_.ple_multipliers[0];
-            for (int j = 1; j < n; ++j) {
-                mixed ^= static_cast<uint64_t>(ctx[j]) * cfg_.ple_multipliers[j];
-            }
-            const int base = (n - 2) * per_gram;
-            for (int g = 0; g < per_gram; ++g) {
-                const int h_i = base + g;
-                const uint64_t row = (mixed % cfg_.ple_head_vocab_sizes[h_i]) + cfg_.ple_head_offsets[h_i];
-                const auto * blks = reinterpret_cast<const BlockQ8_0 *>(ple_tbl_bytes_ + row * ple_row_bytes_);
-                float * dst_h = dst_tok + static_cast<size_t>(h_i) * hdim;
-                for (int b = 0; b < n_blks; ++b) {
-                    const float d = fp16_bits_to_f32(blks[b].d) * ple_scale_;
-                    const int8_t * qs = blks[b].qs;
-                    float * out_b = dst_h + b * 32;
-                    for (int k = 0; k < 32; ++k) out_b[k] = d * static_cast<float>(qs[k]);
-                }
-            }
-        }
-    }
+    qwen4_compute_ple_host(cfg_, ple_tbl_, token_history_, tokens, positions, T, out_emb);
 }
 
 void Qwen4ExpModel::run_hc_mix(DevRuntime & rt,
@@ -629,126 +471,159 @@ void Qwen4ExpModel::run_gpu_segment(size_t gi, int T, bool run_argmax, int kv_le
     const int hc         = cfg_.hc_mult;
     const int hc_dim     = hc * H;
     const float inv_hc   = 1.0f / static_cast<float>(hc);
-    const int conv_dim   = 2 * cfg_.ssm_n_group * cfg_.ssm_d_state + cfg_.ssm_d_inner;
-    const int d_q        = cfg_.n_head * cfg_.head_dim;
-    const int max_sel    = cfg_.idx_top_k + cfg_.idx_kpool;
-    const float attn_sc  = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
-    const float gdn_sc   = 1.0f / std::sqrt(static_cast<float>(cfg_.ssm_d_state));
 
     if (gi == 0) {
         launch_embedding_lookup(tok_embd_, rt.d_tokens, rt.d_cur, H, 1, T, st);
         launch_hc_init(rt.d_cur, rt.d_res_hc, H, hc, T, st);
     }
 
-    for (int il = rt.layer_start; il < rt.layer_end; ++il) {
-        const auto & L = layers_[il];
+    struct CudaOps {
+        Qwen4ExpModel * self;
+        DevRuntime *    rt;
+        int             kv_len_max;
 
-        // 0. Optional PLE n-gram Engram (blk.1) BEFORE hc_attn!
-        if (L.is_ple && ple_tbl_bytes_) {
-            launch_linear(rt.cublas, L.ple_key,   rt.d_ple_emb, rt.d_ple_key, T, rt.d_scratch, rt.scratch_bytes, st);
-            launch_linear(rt.cublas, L.ple_value, rt.d_ple_emb, rt.d_ple_val, T, rt.d_scratch, rt.scratch_bytes, st);
-            launch_hc_grouped_rmsnorm(rt.d_ple_key, static_cast<const float *>(L.ple_norm_key.ptr),   rt.d_ple_key,   H, hc, T, cfg_.rms_eps, st);
-            launch_hc_grouped_rmsnorm(rt.d_res_hc,  static_cast<const float *>(L.ple_norm_query.ptr), rt.d_ple_query, H, hc, T, cfg_.rms_eps, st);
-            launch_ple_gate_value(rt.d_ple_key, rt.d_ple_query, rt.d_ple_val, rt.d_ple_gated, H, hc, T, st);
-            launch_hc_grouped_rmsnorm(rt.d_ple_gated, static_cast<const float *>(L.ple_norm_conv.ptr), rt.d_ple_norm, H, hc, T, cfg_.rms_eps, st);
-            launch_ple_dilated_conv1d_silu_add(rt.d_ple_norm, static_cast<const float *>(L.ple_conv1d.ptr),
-                                               ple_conv_[il], rt.d_ple_gated, rt.d_res_hc,
-                                               hc_dim, cfg_.ple_conv_kernel, cfg_.ple_ngram_size, T, st);
+        void ple_engram(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            if (!self->ple_tbl_.valid()) return;
+            const int H      = cfg.n_embd;
+            const int hc     = cfg.hc_mult;
+            const int hc_dim = hc * H;
+            cudaStream_t st  = rt->stream;
+            launch_linear(rt->cublas, L.ple_key,   rt->d_ple_emb, rt->d_ple_key, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_linear(rt->cublas, L.ple_value, rt->d_ple_emb, rt->d_ple_val, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_hc_grouped_rmsnorm(rt->d_ple_key, static_cast<const float *>(L.ple_norm_key.ptr),   rt->d_ple_key,   H, hc, T_cur, cfg.rms_eps, st);
+            launch_hc_grouped_rmsnorm(rt->d_res_hc,  static_cast<const float *>(L.ple_norm_query.ptr), rt->d_ple_query, H, hc, T_cur, cfg.rms_eps, st);
+            launch_ple_gate_value(rt->d_ple_key, rt->d_ple_query, rt->d_ple_val, rt->d_ple_gated, H, hc, T_cur, st);
+            launch_hc_grouped_rmsnorm(rt->d_ple_gated, static_cast<const float *>(L.ple_norm_conv.ptr), rt->d_ple_norm, H, hc, T_cur, cfg.rms_eps, st);
+            launch_ple_dilated_conv1d_silu_add(rt->d_ple_norm, static_cast<const float *>(L.ple_conv1d.ptr),
+                                               self->ple_conv_[il], rt->d_ple_gated, rt->d_res_hc,
+                                               hc_dim, cfg.ple_conv_kernel, cfg.ple_ngram_size, T_cur, st);
         }
 
-        // 1. Pre-Attn mHC mix -> rt.d_cur [T, H] + rt.d_hc_inject [T, hc]
-        run_hc_mix(rt, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T);
+        void hc_attn_mix(int il, int T_cur) {
+            const auto & L = self->layers_[il];
+            self->run_hc_mix(*rt, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T_cur);
+        }
 
-        // 2. Token Mixer (GDN linear attention OR Full QSA attention)
-        if (L.is_recr) {
-            if (T < 16 && L.wqkv.dtype == DType::Q8_0 && L.wqkv_gate.dtype == DType::Q8_0) {
-                launch_quantize_q8_1(rt.d_cur, rt.d_scratch, H, T, st);
-                launch_linear_q8_0_prequant(L.wqkv,      rt.d_scratch, rt.d_qkv_raw, T, st);
-                launch_linear_q8_0_prequant(L.wqkv_gate, rt.d_scratch, rt.d_z,       T, st);
+        void gdn_branch(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            const int H      = cfg.n_embd;
+            const int conv_dim = 2 * cfg.ssm_n_group * cfg.ssm_d_state + cfg.ssm_d_inner;
+            const float gdn_sc = 1.0f / std::sqrt(static_cast<float>(cfg.ssm_d_state));
+            cudaStream_t st  = rt->stream;
+            if (T_cur < 16 && L.wqkv.dtype == DType::Q8_0 && L.wqkv_gate.dtype == DType::Q8_0) {
+                launch_quantize_q8_1(rt->d_cur, rt->d_scratch, H, T_cur, st);
+                launch_linear_q8_0_prequant(L.wqkv,      rt->d_scratch, rt->d_qkv_raw, T_cur, st);
+                launch_linear_q8_0_prequant(L.wqkv_gate, rt->d_scratch, rt->d_z,       T_cur, st);
             } else {
-                launch_linear(rt.cublas, L.wqkv,      rt.d_cur, rt.d_qkv_raw, T, rt.d_scratch, rt.scratch_bytes, st);
-                launch_linear(rt.cublas, L.wqkv_gate, rt.d_cur, rt.d_z,       T, rt.d_scratch, rt.scratch_bytes, st);
+                launch_linear(rt->cublas, L.wqkv,      rt->d_cur, rt->d_qkv_raw, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+                launch_linear(rt->cublas, L.wqkv_gate, rt->d_cur, rt->d_z,       T_cur, rt->d_scratch, rt->scratch_bytes, st);
             }
-            launch_linear(rt.cublas, L.ssm_alpha, rt.d_cur, rt.d_alpha, T, rt.d_scratch, rt.scratch_bytes, st);
-            launch_linear(rt.cublas, L.ssm_beta,  rt.d_cur, rt.d_beta,  T, rt.d_scratch, rt.scratch_bytes, st);
+            launch_linear(rt->cublas, L.ssm_alpha, rt->d_cur, rt->d_alpha, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_linear(rt->cublas, L.ssm_beta,  rt->d_cur, rt->d_beta,  T_cur, rt->d_scratch, rt->scratch_bytes, st);
 
-            launch_ssm_conv1d_silu(rt.d_qkv_raw, static_cast<const float *>(L.ssm_conv1d.ptr),
-                                   gdn_conv_[il], rt.d_qkv_conv, T, conv_dim, st, nullptr);
-            launch_qwen_gdn_gate_and_beta(rt.d_alpha, static_cast<const float *>(L.ssm_dt.ptr),
+            launch_ssm_conv1d_silu(rt->d_qkv_raw, static_cast<const float *>(L.ssm_conv1d.ptr),
+                                   self->gdn_conv_[il], rt->d_qkv_conv, T_cur, conv_dim, st, nullptr);
+            launch_qwen_gdn_gate_and_beta(rt->d_alpha, static_cast<const float *>(L.ssm_dt.ptr),
                                           static_cast<const float *>(L.ssm_a.ptr),
-                                          rt.d_beta, T, cfg_.ssm_dt_rank, st);
-            launch_qwen_gdn_packed_d128(rt.d_qkv_conv, rt.d_alpha, rt.d_beta,
-                                        gdn_state_[il], rt.d_gdn_out,
-                                        T, cfg_.ssm_n_group, cfg_.ssm_dt_rank,
-                                        cfg_.rms_eps, gdn_sc, st, nullptr);
-            // Qwen3.8 GDN uses SIGMOID output gate (not SiLU)!
-            launch_rms_norm_sigmoid_gate_d128(rt.d_gdn_out, static_cast<const float *>(L.ssm_norm.ptr),
-                                              rt.d_z, T, cfg_.ssm_dt_rank, cfg_.rms_eps, st);
-            launch_linear(rt.cublas, L.ssm_out, rt.d_gdn_out, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, st);
-        } else {
-            // QSA Indexer K/Q projections + k-pool update + top-k selection!
-            launch_linear(rt.cublas, L.idx_k_proj, rt.d_cur, rt.d_idx_k, T, rt.d_scratch, rt.scratch_bytes, st);
-            launch_qsa_k_raw_write_and_pool(rt.d_idx_k, idx_k_raw_cache_[il], idx_k_pool_cache_[il],
-                                            static_cast<const float *>(L.idx_k_norm.ptr), rt.d_pos,
-                                            T, cfg_.idx_kpool, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-            launch_linear(rt.cublas, L.idx_q_proj, rt.d_cur, rt.d_idx_q, T, rt.d_scratch, rt.scratch_bytes, st);
-            launch_qsa_q_norm_rope(rt.d_idx_q, static_cast<const float *>(L.idx_q_norm.ptr), rt.d_pos,
-                                   T, cfg_.idx_n_head, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-            launch_qsa_select_topk(rt.d_idx_q, idx_k_pool_cache_[il], rt.d_pos,
-                                   rt.d_sel_pos, rt.d_sel_len, rt.d_scratch, rt.scratch_bytes,
-                                   T, cfg_.idx_n_head, cfg_.idx_kpool, cfg_.idx_top_k, kv_len_max, st);
+                                          rt->d_beta, T_cur, cfg.ssm_dt_rank, st);
+            launch_qwen_gdn_packed_d128(rt->d_qkv_conv, rt->d_alpha, rt->d_beta,
+                                        self->gdn_state_[il], rt->d_gdn_out,
+                                        T_cur, cfg.ssm_n_group, cfg.ssm_dt_rank,
+                                        cfg.rms_eps, gdn_sc, st, nullptr);
+            launch_rms_norm_sigmoid_gate_d128(rt->d_gdn_out, static_cast<const float *>(L.ssm_norm.ptr),
+                                              rt->d_z, T_cur, cfg.ssm_dt_rank, cfg.rms_eps, st);
+            launch_linear(rt->cublas, L.ssm_out, rt->d_gdn_out, rt->d_sub_out, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+        }
 
-            // Standard Qwen d256 GQA projections
-            if (T < 16 && L.wq.dtype == DType::Q8_0) {
-                launch_quantize_q8_1(rt.d_cur, rt.d_scratch, H, T, st);
-                launch_linear_q8_0_prequant(L.wq, rt.d_scratch, rt.d_q_full, T, st);
-                launch_linear_q8_0_prequant(L.wk, rt.d_scratch, rt.d_k,      T, st);
-                launch_linear_q8_0_prequant(L.wv, rt.d_scratch, rt.d_v,      T, st);
+        void qsa_attn_branch(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            const int H      = cfg.n_embd;
+            const int d_q    = cfg.n_head * cfg.head_dim;
+            const int max_sel = cfg.idx_top_k + cfg.idx_kpool;
+            const float attn_sc = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+            cudaStream_t st  = rt->stream;
+
+            launch_linear(rt->cublas, L.idx_k_proj, rt->d_cur, rt->d_idx_k, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_qsa_k_raw_write_and_pool(rt->d_idx_k, self->idx_k_raw_cache_[il], self->idx_k_pool_cache_[il],
+                                            static_cast<const float *>(L.idx_k_norm.ptr), rt->d_pos,
+                                            T_cur, cfg.idx_kpool, cfg.rope_dim, cfg.rms_eps, cfg.rope_freq_base, st);
+            launch_linear(rt->cublas, L.idx_q_proj, rt->d_cur, rt->d_idx_q, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_qsa_q_norm_rope(rt->d_idx_q, static_cast<const float *>(L.idx_q_norm.ptr), rt->d_pos,
+                                   T_cur, cfg.idx_n_head, cfg.rope_dim, cfg.rms_eps, cfg.rope_freq_base, st);
+            launch_qsa_select_topk(rt->d_idx_q, self->idx_k_pool_cache_[il], rt->d_pos,
+                                   rt->d_sel_pos, rt->d_sel_len, rt->d_scratch, rt->scratch_bytes,
+                                   T_cur, cfg.idx_n_head, cfg.idx_kpool, cfg.idx_top_k, kv_len_max, st);
+
+            if (T_cur < 16 && L.wq.dtype == DType::Q8_0) {
+                launch_quantize_q8_1(rt->d_cur, rt->d_scratch, H, T_cur, st);
+                launch_linear_q8_0_prequant(L.wq, rt->d_scratch, rt->d_q_full, T_cur, st);
+                launch_linear_q8_0_prequant(L.wk, rt->d_scratch, rt->d_k,      T_cur, st);
+                launch_linear_q8_0_prequant(L.wv, rt->d_scratch, rt->d_v,      T_cur, st);
             } else {
-                launch_linear(rt.cublas, L.wq, rt.d_cur, rt.d_q_full, T, rt.d_scratch, rt.scratch_bytes, st);
-                launch_linear(rt.cublas, L.wk, rt.d_cur, rt.d_k,      T, rt.d_scratch, rt.scratch_bytes, st);
-                launch_linear(rt.cublas, L.wv, rt.d_cur, rt.d_v,      T, rt.d_scratch, rt.scratch_bytes, st);
+                launch_linear(rt->cublas, L.wq, rt->d_cur, rt->d_q_full, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+                launch_linear(rt->cublas, L.wk, rt->d_cur, rt->d_k,      T_cur, rt->d_scratch, rt->scratch_bytes, st);
+                launch_linear(rt->cublas, L.wv, rt->d_cur, rt->d_v,      T_cur, rt->d_scratch, rt->scratch_bytes, st);
             }
-            launch_qwen_qgate_split_norm_rope_d256(rt.d_q_full, static_cast<const float *>(L.attn_q_norm.ptr),
-                                                   rt.d_pos, rt.d_q, rt.d_gate,
-                                                   T, cfg_.n_head, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-            launch_qwen_k_norm_rope_d256(rt.d_k, static_cast<const float *>(L.attn_k_norm.ptr),
-                                         rt.d_pos, T, cfg_.n_head_kv, cfg_.rope_dim, cfg_.rms_eps, cfg_.rope_freq_base, st);
-            launch_gqa_kv_write_d256(rt.d_k, rt.d_v, k_cache_[il], v_cache_[il], cfg_.kv_q8_0,
-                                     rt.d_pos, T, cfg_.n_head_kv, st);
-            launch_gqa_attn_d256_qsa(rt.d_q, k_cache_[il], v_cache_[il], cfg_.kv_q8_0,
-                                     rt.d_pos, rt.d_sel_pos, rt.d_sel_len,
-                                     rt.d_attn_out, rt.d_scratch, rt.scratch_bytes,
-                                     T, cfg_.n_head, cfg_.n_head_kv, max_sel, attn_sc,
-                                     rt.cublas, kv_len_max, cfg_.idx_top_k, cfg_.idx_kpool, st);
-            launch_inkling2_sigmoid_gate_mul(rt.d_attn_out, rt.d_gate, static_cast<int64_t>(T) * d_q, st);
-            launch_linear(rt.cublas, L.wo, rt.d_attn_out, rt.d_sub_out, T, rt.d_scratch, rt.scratch_bytes, st);
+            launch_qwen_qgate_split_norm_rope_d256(rt->d_q_full, static_cast<const float *>(L.attn_q_norm.ptr),
+                                                   rt->d_pos, rt->d_q, rt->d_gate,
+                                                   T_cur, cfg.n_head, cfg.rope_dim, cfg.rms_eps, cfg.rope_freq_base, st);
+            launch_qwen_k_norm_rope_d256(rt->d_k, static_cast<const float *>(L.attn_k_norm.ptr),
+                                         rt->d_pos, T_cur, cfg.n_head_kv, cfg.rope_dim, cfg.rms_eps, cfg.rope_freq_base, st);
+            launch_gqa_kv_write_d256(rt->d_k, rt->d_v, self->k_cache_[il], self->v_cache_[il], cfg.kv_q8_0,
+                                     rt->d_pos, T_cur, cfg.n_head_kv, st);
+            launch_gqa_attn_d256_qsa(rt->d_q, self->k_cache_[il], self->v_cache_[il], cfg.kv_q8_0,
+                                     rt->d_pos, rt->d_sel_pos, rt->d_sel_len,
+                                     rt->d_attn_out, rt->d_scratch, rt->scratch_bytes,
+                                     T_cur, cfg.n_head, cfg.n_head_kv, max_sel, attn_sc,
+                                     rt->cublas, kv_len_max, cfg.idx_top_k, cfg.idx_kpool, st);
+            launch_inkling2_sigmoid_gate_mul(rt->d_attn_out, rt->d_gate, static_cast<int64_t>(T_cur) * d_q, st);
+            launch_linear(rt->cublas, L.wo, rt->d_attn_out, rt->d_sub_out, T_cur, rt->d_scratch, rt->scratch_bytes, st);
         }
 
-        // 3. Post-Attn mHC combine -> res_hc += sub_out * 2*sigmoid(inject / hc)
-        launch_hc_combine(rt.d_res_hc, rt.d_sub_out, rt.d_hc_inject, inv_hc, H, hc, T, st);
-
-        // 4. Pre-FFN mHC mix -> rt.d_cur [T, H] + rt.d_hc_inject [T, hc]
-        run_hc_mix(rt, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T);
-
-        // 5. Softmax MoE (512 experts, k=10, Q6_K/Q8_0) + Gated Shared Expert
-        launch_linear(rt.cublas, L.ffn_gate_inp,       rt.d_cur, rt.d_router,     T, rt.d_scratch, rt.scratch_bytes, st);
-        launch_linear(rt.cublas, L.ffn_gate_inp_shexp, rt.d_cur, rt.d_shexp_gate, T, rt.d_scratch, rt.scratch_bytes, st);
-        launch_moe_route_softmax(rt.d_router, rt.d_top_ids, rt.d_top_w,
-                                 T, cfg_.n_expert, cfg_.n_expert_used, true, cfg_.expert_weights_scale, st);
-        launch_qwen_moe_ffn_gated_shared(rt.cublas,
-                                         L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
-                                         L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
-                                         rt.d_cur, rt.d_top_ids, rt.d_top_w, rt.d_shexp_gate,
-                                         rt.d_sub_out, rt.d_scratch, rt.scratch_bytes,
-                                         T, cfg_.n_expert_used, st);
-
-        // 6. Post-FFN mHC combine
-        launch_hc_combine(rt.d_res_hc, rt.d_sub_out, rt.d_hc_inject, inv_hc, H, hc, T, st);
-        if (hook_ != nullptr && hook_->hooks_layer(il)) {
-            hook_->on_post_layer(il, rt.device, rt.d_res_hc, T, H, hc, st);
+        void hc_attn_combine(int /*il*/, int T_cur) {
+            const auto & cfg = self->cfg_;
+            launch_hc_combine(rt->d_res_hc, rt->d_sub_out, rt->d_hc_inject,
+                              1.0f / static_cast<float>(cfg.hc_mult), cfg.n_embd, cfg.hc_mult, T_cur, rt->stream);
         }
-    }
+
+        void hc_ffn_mix(int il, int T_cur) {
+            const auto & L = self->layers_[il];
+            self->run_hc_mix(*rt, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T_cur);
+        }
+
+        void moe_gated_shared_ffn(int il, int T_cur) {
+            const auto & L   = self->layers_[il];
+            const auto & cfg = self->cfg_;
+            cudaStream_t st  = rt->stream;
+            launch_linear(rt->cublas, L.ffn_gate_inp,       rt->d_cur, rt->d_router,     T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_linear(rt->cublas, L.ffn_gate_inp_shexp, rt->d_cur, rt->d_shexp_gate, T_cur, rt->d_scratch, rt->scratch_bytes, st);
+            launch_moe_route_softmax(rt->d_router, rt->d_top_ids, rt->d_top_w,
+                                     T_cur, cfg.n_expert, cfg.n_expert_used, true, cfg.expert_weights_scale, st);
+            launch_qwen_moe_ffn_gated_shared(rt->cublas,
+                                             L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
+                                             L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp,
+                                             rt->d_cur, rt->d_top_ids, rt->d_top_w, rt->d_shexp_gate,
+                                             rt->d_sub_out, rt->d_scratch, rt->scratch_bytes,
+                                             T_cur, cfg.n_expert_used, st);
+        }
+
+        void hc_ffn_combine(int /*il*/, int T_cur) {
+            const auto & cfg = self->cfg_;
+            launch_hc_combine(rt->d_res_hc, rt->d_sub_out, rt->d_hc_inject,
+                              1.0f / static_cast<float>(cfg.hc_mult), cfg.n_embd, cfg.hc_mult, T_cur, rt->stream);
+        }
+
+        void invoke_layer_hook(int il, int T_cur, LayerHook * hook) {
+            hook->on_post_layer(il, rt->device, rt->d_res_hc, T_cur, self->cfg_.n_embd, self->cfg_.hc_mult, rt->stream);
+        }
+    };
+
+    CudaOps ops{this, &rt, kv_len_max};
+    run_qwen4exp_layers(ops, cfg_, hook_, rt.layer_start, rt.layer_end, T);
 
     // 7. Final Output mHC Head Mix (no separate output_norm!) -> LM head
     if (gi + 1 == runtimes_.size()) {
@@ -804,7 +679,7 @@ void Qwen4ExpModel::forward(const std::vector<int32_t> & tokens,
     const int kv_len_max = max_p + 1;
 
     // Host-RAM PLE n-gram lookup (only 2.7 KB / token!)
-    if (ple_tbl_bytes_) {
+    if (ple_tbl_.valid()) {
         compute_ple_host(tokens.data(), positions.data(), T, h_ple_buf_);
     }
 
@@ -819,7 +694,7 @@ void Qwen4ExpModel::forward(const std::vector<int32_t> & tokens,
             cuda_ok(cudaStreamSynchronize(runtimes_[gi - 1].stream), "fwd prev sync");
             cuda_ok(cudaMemcpyPeerAsync(rt.d_res_hc, rt.device, runtimes_[gi - 1].d_res_hc, runtimes_[gi - 1].device, xfer_b, rt.stream), "fwd peer");
         }
-        if (rt.has_ple_layer && ple_tbl_bytes_) {
+        if (rt.has_ple_layer && ple_tbl_.valid()) {
             cuda_ok(cudaMemcpyAsync(rt.d_ple_emb, h_ple_buf_.data(), h_ple_buf_.size() * sizeof(float), cudaMemcpyHostToDevice, rt.stream), "fwd ple");
         }
         cuda_ok(cudaMemcpyAsync(rt.d_pos, positions.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, rt.stream), "fwd pos");
@@ -836,7 +711,7 @@ void Qwen4ExpModel::forward(const std::vector<int32_t> & tokens,
 int32_t Qwen4ExpModel::forward_decode_greedy(int32_t token, int32_t pos) {
     if (use_cuda_graphs_ && !graphs_ready_) capture_decode_graphs();
 
-    if (ple_tbl_bytes_) {
+    if (ple_tbl_.valid()) {
         compute_ple_host(&token, &pos, 1, h_ple_buf_);
     }
     const size_t xfer_b = static_cast<size_t>(cfg_.hc_mult) * cfg_.n_embd * sizeof(float);
@@ -850,7 +725,7 @@ int32_t Qwen4ExpModel::forward_decode_greedy(int32_t token, int32_t pos) {
             cuda_ok(cudaStreamWaitEvent(rt.stream, runtimes_[gi - 1].done_event, 0), "dec wait");
             cuda_ok(cudaMemcpyPeerAsync(rt.d_res_hc, rt.device, runtimes_[gi - 1].d_res_hc, runtimes_[gi - 1].device, xfer_b, rt.stream), "dec peer");
         }
-        if (rt.has_ple_layer && ple_tbl_bytes_) {
+        if (rt.has_ple_layer && ple_tbl_.valid()) {
             cuda_ok(cudaMemcpyAsync(rt.d_ple_emb, h_ple_buf_.data(), h_ple_buf_.size() * sizeof(float), cudaMemcpyHostToDevice, rt.stream), "dec ple");
         }
         cuda_ok(cudaMemcpyAsync(rt.d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt.stream), "dec pos");

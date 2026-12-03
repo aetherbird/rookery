@@ -2,6 +2,7 @@
 #include "gguf/reader.h"
 #include "models/bailingmoe3.h"
 #include "models/gemma4.h"
+#include "models/glm5_next.h"
 #include "models/inkling2_loop.h"
 #include "models/maxwell_moe.h"
 #include "models/qwen35_moe.h"
@@ -29,6 +30,7 @@ struct HostEvalModel {
     std::unique_ptr<rookery::Inkling2LoopModel> inkling2;
     std::unique_ptr<rookery::BailingMoe3Model>  bailing3;
     std::unique_ptr<rookery::Gemma4Model>       gemma4;
+    std::unique_ptr<rookery::Glm5NextModel>     glm5;
     std::unique_ptr<rookery::SenseNovaLoopModel> sensenova;
 
     void load(const std::string & path, const std::vector<int> & gpus, const std::vector<float> & split, int max_ctx) {
@@ -49,6 +51,9 @@ struct HostEvalModel {
         } else if (arch == "gemma4") {
             gemma4 = std::make_unique<rookery::Gemma4Model>();
             gemma4->load(path, gpus, split, max_ctx, rookery::KvCacheType::Q8_0, 1.0f);
+        } else if (arch == "glm5next" || arch == "glm5-next" || arch == "glm5_next") {
+            glm5 = std::make_unique<rookery::Glm5NextModel>();
+            glm5->load(path, gpus, split, max_ctx, true, false);
         } else if (arch == "sensenova_loop") {
             sensenova = std::make_unique<rookery::SenseNovaLoopModel>();
             sensenova->load(path, gpus, split, max_ctx, true, false);
@@ -63,11 +68,13 @@ struct HostEvalModel {
         if (inkling2) return inkling2->config().n_embd;
         if (bailing3) return bailing3->config().n_embd;
         if (gemma4) return gemma4->config().n_embd;
+        if (glm5) return glm5->config().n_embd;
         if (sensenova) return sensenova->config().n_embd;
         return maxwell->config().n_embd;
     }
     int hc_mult() const {
         if (qwen4exp) return qwen4exp->config().hc_mult;
+        if (glm5) return glm5->config().hc_mult;
         if (qwen35 || inkling2 || bailing3 || gemma4 || sensenova) return 1;
         return maxwell->config().hc_mult;
     }
@@ -77,6 +84,7 @@ struct HostEvalModel {
         if (inkling2) return inkling2->layer_devices();
         if (bailing3) return bailing3->layer_devices();
         if (gemma4) return gemma4->layer_devices();
+        if (glm5) return glm5->layer_devices();
         if (sensenova) return sensenova->layer_devices();
         return maxwell->layer_devices();
     }
@@ -86,6 +94,7 @@ struct HostEvalModel {
         else if (inkling2) inkling2->set_layer_hook(h);
         else if (bailing3) bailing3->set_layer_hook(h);
         else if (gemma4) gemma4->set_layer_hook(h);
+        else if (glm5) glm5->set_layer_hook(h);
         else if (sensenova) sensenova->set_layer_hook(h);
         else maxwell->set_layer_hook(h);
     }
@@ -95,6 +104,7 @@ struct HostEvalModel {
         else if (inkling2) inkling2->set_use_cuda_graphs(en);
         else if (bailing3) bailing3->set_use_cuda_graphs(en);
         else if (gemma4) gemma4->set_use_cuda_graphs(en);
+        else if (glm5) glm5->set_use_cuda_graphs(en);
         else if (sensenova) sensenova->set_use_cuda_graphs(en);
         else maxwell->set_use_cuda_graphs(en);
     }
@@ -104,6 +114,7 @@ struct HostEvalModel {
         else if (inkling2) inkling2->warmup_decode_graphs();
         else if (bailing3) bailing3->warmup_decode_graphs();
         else if (gemma4) gemma4->warmup_decode_graphs();
+        else if (glm5) glm5->warmup_decode_graphs();
         else if (sensenova) sensenova->warmup_decode_graphs();
         else maxwell->warmup_decode_graphs();
     }
@@ -113,6 +124,7 @@ struct HostEvalModel {
         else if (inkling2) inkling2->reset_state();
         else if (bailing3) bailing3->reset_state();
         else if (gemma4) gemma4->reset_state();
+        else if (glm5) glm5->reset_state();
         else if (sensenova) sensenova->reset_state();
     }
     void forward(const std::vector<int32_t> & t, const std::vector<int32_t> & p, std::vector<float> & l) {
@@ -121,6 +133,7 @@ struct HostEvalModel {
         else if (inkling2) inkling2->forward(t, p, l);
         else if (bailing3) bailing3->forward(t, p, l);
         else if (gemma4) gemma4->forward(t, p, l);
+        else if (glm5) glm5->forward(t, p, l);
         else if (sensenova) sensenova->forward(t, p, l);
         else maxwell->forward(t, p, l);
     }
@@ -130,6 +143,7 @@ struct HostEvalModel {
         if (inkling2) return inkling2->forward_decode_greedy(t, p);
         if (bailing3) return bailing3->forward_decode_greedy(t, p);
         if (gemma4) return gemma4->forward_decode_greedy(t, p);
+        if (glm5) return glm5->forward_decode_greedy(t, p);
         if (sensenova) return sensenova->forward_decode_greedy(t, p);
         return maxwell->forward_decode_greedy(t, p);
     }
@@ -139,6 +153,7 @@ struct HostEvalModel {
         else if (inkling2) inkling2->forward_decode_logits(t, p, l);
         else if (bailing3) bailing3->forward_decode_logits(t, p, l);
         else if (gemma4) gemma4->forward_decode_logits(t, p, l);
+        else if (glm5) glm5->forward_decode_logits(t, p, l);
         else if (sensenova) sensenova->forward_decode_logits(t, p, l);
         else maxwell->forward_decode_logits(t, p, l);
     }

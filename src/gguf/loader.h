@@ -56,12 +56,39 @@ public:
                             int dev,
                             bool convert_bf16_to_f16 = false);
 
+    // Upload a contiguous expert slice [e_start, e_end) along ne[2] of a 3D MoE tensor.
+    // Preserves GPU SoA unpacking for Q3_K/Q6_K/Q8_0/IQ4_NL/Q4_0 with zero extra VRAM.
+    DeviceTensor upload_expert_slice(const GgufFile & gguf,
+                                     const std::string & name,
+                                     int dev,
+                                     int e_start,
+                                     int e_end,
+                                     bool convert_bf16_to_f16 = false,
+                                     bool required = true);
+
+    DeviceTensor upload_expert_slice(const ShardedGguf & gguf,
+                                     const std::string & name,
+                                     int dev,
+                                     int e_start,
+                                     int e_end,
+                                     bool convert_bf16_to_f16 = false,
+                                     bool required = true);
+
     // Dequantizes any supported GGUF quant (F32/F16/BF16/Q8_0/Q5_0/Q4_K/Q5_K/Q6_K) to F16 on device.
-    // Ideal for small 3D MLA head-projection tensors (attn_k_b, attn_v_b) so cuBLAS FP16 Tensor Cores work on any quant!
+    // Ideal for small 3D MLA head-projection tensors (attn_k_b, attn_v_b) or F32 routers/loop controllers!
+    DeviceTensor upload_as_f16(const GgufFile & gguf,
+                               const std::string & name,
+                               int dev,
+                               bool required = true);
+
     DeviceTensor upload_as_f16(const ShardedGguf & gguf,
                                const std::string & name,
                                int dev,
                                bool required = true);
+
+    DeviceTensor upload_raw_as_f16(const GgufTensorInfo & info,
+                                   const void * src,
+                                   int dev);
 
     void free_all() noexcept;
     void release_staging() noexcept;

@@ -3,6 +3,7 @@
 #include "cpu/cpu_kernels.h"
 #include "cpu/cpu_pool.h"
 #include "gguf/sharded.h"
+#include "models/bailingmoe3_config.h"
 #include "sampler/sampler.h"
 
 #include <cstdint>
@@ -16,40 +17,7 @@ struct MtpStats;
 
 namespace cpu {
 
-struct BailingMoe3CpuConfig {
-    int   n_blocks             = 24;
-    int   n_layers             = 24;
-    int   n_dense_lead         = 1;
-    int   n_nextn              = 0;
-    int   n_embd               = 1536;
-    int   n_ff_dense           = 4608;
-    int   n_vocab              = 157184;
-    int   n_head               = 16;
-    int   kda_head_dim         = 128;
-    float kda_gate_lower_bound = -5.0f;
-    int   q_lora_rank          = 0;
-    int   kv_lora_rank         = 512;
-    int   rope_dim             = 64;
-    int   qk_head_dim_mla      = 192;
-    int   v_head_dim_mla       = 128;
-    float rope_freq_base       = 6000000.0f;
-    int   n_expert             = 128;
-    int   n_expert_used        = 8;
-    int   n_expert_groups      = 0;
-    int   n_group_used         = 0;
-    int   n_ff_exp             = 512;
-    int   n_ff_shexp           = 512;
-    bool  expert_weights_norm  = true;
-    float expert_weights_scale = 2.5f;
-    float rms_eps              = 1e-6f;
-    int         max_ctx        = 131072;
-    KvCacheType kv_type        = KvCacheType::Q8_0;
-    bool        kv_q8_0        = true;
-
-    std::vector<int>   head_count_kv;
-    std::vector<float> swiglu_clamp_exp;
-    std::vector<float> swiglu_clamp_shexp;
-};
+using BailingMoe3CpuConfig = rookery::BailingMoe3Config;
 
 struct BailingMoe3CpuLayer {
     bool is_kda = false;
@@ -111,12 +79,13 @@ public:
     void restore_kda_checkpoint(const KdaCheckpoint & cp);
 
     bool has_mtp() const { return false; }
-    void set_layer_hook(LayerHook * /*hook*/) {}
+    void set_layer_hook(LayerHook * hook) { hook_ = hook; }
     void warmup_decode_graphs() {}
 
     void forward(const std::vector<int32_t> & tokens,
                  const std::vector<int32_t> & positions,
-                 std::vector<float> & out_logits);
+                 std::vector<float> & out_logits,
+                 bool compute_logits = true);
 
     int32_t forward_decode_greedy(int32_t token, int32_t pos);
     void    forward_decode_logits(int32_t token, int32_t pos, std::vector<float> & out_logits);
@@ -128,11 +97,12 @@ public:
 private:
     CpuTensor bind_tensor(const std::string & name, bool required = true) const;
     void ensure_batch_buffers(int T);
-    void run_forward(const int32_t * tokens, const int32_t * positions, int T, float * out_logits);
+    void run_forward(const int32_t * tokens, const int32_t * positions, int T, float * out_logits, bool compute_logits = true);
 
     ShardedGguf                    sg_; // owns mmap backing all zero-copy CpuTensors!
     BailingMoe3CpuConfig           cfg_;
     ThreadPool                     pool_;
+    LayerHook *                    hook_ = nullptr;
 
     CpuTensor                      tok_embd_;
     CpuTensor                      output_norm_;

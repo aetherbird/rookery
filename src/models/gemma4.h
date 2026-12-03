@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // LayerHook
+#include "core/model_interface.h"
+#include "models/gemma4_config.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -12,36 +13,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct Gemma4Config {
-    int   n_layers              = 35;
-    int   n_embd                = 1536;
-    int   n_vocab               = 262144;
-    int   n_head                = 8;
-    int   max_head_kv           = 1;
-    int   head_dim_full         = 512;
-    int   head_dim_swa          = 256;
-    int   rope_dim_full         = 512;
-    int   rope_dim_swa          = 256;
-    float rope_freq_base_full   = 1000000.0f;
-    float rope_freq_base_swa    = 10000.0f;
-    float rope_scale_full       = 1.0f;
-    float rms_eps               = 1e-6f;
-    int   sliding_window        = 512;
-    int   shared_kv_layers      = 20;
-    int   n_layer_kv_from_start = 15; // layers [0..n_layer_kv_from_start) own KV caches
-    int   n_embd_per_layer      = 256;
-    float final_logit_softcap   = 30.0f;
-    int   max_ctx               = 8192;
-    KvCacheType kv_type         = KvCacheType::Q8_0;
-    bool  tied_embeddings       = true;
-
-    std::vector<int>  n_head_kv;  // [n_layers] (can vary per layer, e.g. 8 SWA / 1 Full on 12B)
-    std::vector<int>  n_ff;       // [n_layers]
-    std::vector<bool> is_swa;     // [n_layers]
-    std::vector<int>  kv_source;  // [n_layers]: own layer index if < n_layer_kv_from_start, else shared source layer
-    std::vector<int>  kv_cap;     // [n_layers]: ring capacity (swa+max_batch for SWA, max_ctx for Full)
-};
 
 struct Gemma4LayerWeights {
     int  device    = 0;
@@ -62,6 +33,25 @@ struct Gemma4LayerWeights {
     DeviceTensor ffn_norm;
     DeviceTensor ffn_gate, ffn_up, ffn_down;
     DeviceTensor ffn_post_norm;
+
+    // Sparse MoE branch (optional)
+    bool         is_moe = false;
+    DeviceTensor ffn_pre_norm_2;
+    DeviceTensor ffn_post_norm_1;
+    DeviceTensor ffn_post_norm_2;
+    DeviceTensor ffn_gate_inp;
+    DeviceTensor ffn_gate_inp_scale;
+    DeviceTensor ffn_gate_up_exps;
+    DeviceTensor ffn_gate_exps;
+    DeviceTensor ffn_up_exps;
+    DeviceTensor ffn_down_exps;
+    DeviceTensor ffn_down_exps_scale;
+
+    // Optional additive Residual Expert Bank (ResMoE)
+    DeviceTensor res_moe_gate_inp;
+    DeviceTensor res_moe_gate_exps;
+    DeviceTensor res_moe_up_exps;
+    DeviceTensor res_moe_down_exps;
 
     // Per-Layer Embedding (PLE) gating block
     DeviceTensor per_layer_inp_gate;
@@ -97,6 +87,18 @@ public:
 
     void reset_state();
 
+    int swa_safe_rollback_limit() const {
+        if (cfg_.sliding_window <= 0) return cfg_.max_ctx;
+        int min_slack = cfg_.max_ctx;
+        for (int il = 0; il < cfg_.n_layers && il < static_cast<int>(cfg_.kv_cap.size()); ++il) {
+            if (cfg_.is_swa[il]) {
+                if (cfg_.kv_cap[il] >= cfg_.max_ctx) continue;
+                min_slack = std::min(min_slack, std::max(0, cfg_.kv_cap[il] - cfg_.sliding_window));
+            }
+        }
+        return min_slack;
+    }
+
     void set_layer_hook(LayerHook * hook) { hook_ = hook; invalidate_graphs(); }
     void set_use_cuda_graphs(bool enable) { use_cuda_graphs_ = enable; invalidate_graphs(); }
     void warmup_decode_graphs();
@@ -123,9 +125,14 @@ private:
         int             layer_start     = 0;
         int             layer_end       = 0;
         cudaStream_t    stream          = nullptr;
+        cudaStream_t    stream_aux      = nullptr;
         cudaEvent_t     done_event      = nullptr;
+        cudaEvent_t     ev_fork         = nullptr;
+        cudaEvent_t     ev_join         = nullptr;
         cublasHandle_t  cublas          = nullptr;
         cudaGraphExec_t decode_graph_t1 = nullptr;
+        void *          d_scratch_aux   = nullptr;
+        size_t          scratch_aux_bytes = 0;
 
         float *   d_cur          = nullptr; // [T, H]
         float *   d_norm         = nullptr; // [T, H]
@@ -137,6 +144,14 @@ private:
         float *   d_attn_out     = nullptr; // [T, n_head * max_head_dim]
         float *   d_ff_gate      = nullptr; // [T, max_ff]
         float *   d_ff_up        = nullptr; // [T, max_ff]
+        float *   d_ff_mlp       = nullptr; // [T, H] (MoE dense branch)
+        float *   d_ff_moe       = nullptr; // [T, H] (MoE routed branch)
+        float *   d_router       = nullptr; // [T, n_expert]
+        int32_t * d_top_ids      = nullptr; // [T, n_expert_used]
+        float *   d_top_w        = nullptr; // [T, n_expert_used]
+        float *   d_res_router   = nullptr; // [T, res_moe_n_expert]
+        int32_t * d_res_top_ids  = nullptr; // [T, res_moe_n_expert_used]
+        float *   d_res_top_w    = nullptr; // [T, res_moe_n_expert_used]
         float *   d_ple_raw      = nullptr; // [T, n_layers * ple_dim] (GPU 0 only)
         float *   d_ple_proj     = nullptr; // [T, n_layers * ple_dim] (GPU 0 only)
         float *   d_ple          = nullptr; // [T, n_layers * ple_dim] (replicated / transferred per GPU if multi-GPU)

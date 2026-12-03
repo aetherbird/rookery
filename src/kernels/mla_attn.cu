@@ -1009,6 +1009,15 @@ struct alignas(64) MlaKv576Q8Pos {
 };
 static_assert(sizeof(MlaKv576Q8Pos) == 640, "MlaKv576Q8Pos must be 640 bytes");
 
+// 64-byte-aligned SoA-per-position Q4_0 MLA KV entry (384 B/pos = 6 cache lines, matches CpuMlaKv576Q4Pos!)
+// qs[b*16 + j] = (q[j] & 0xF) | (q[j+16] << 4), q in [1..15], dequant = d[b] * (q - 8)
+struct alignas(64) MlaKv576Q4Pos {
+    uint8_t  qs[288];
+    uint16_t d[18];
+    uint8_t  pad[60];
+};
+static_assert(sizeof(MlaKv576Q4Pos) == 384, "MlaKv576Q4Pos must be 384 bytes");
+
 __global__ void mla_rope_split_q_kernel(
     const float * __restrict__ q_all,   // [T, n_heads, qk_nope + rope_dim]
     const int32_t * __restrict__ pos,   // [T]
@@ -1041,12 +1050,12 @@ __global__ void mla_rope_split_q_kernel(
     }
 }
 
-template <bool KV_Q8_0>
+template <KvCacheType KV_TYPE>
 __global__ void mla_kv_norm_rope_write_576_kernel(
     const float * __restrict__ kv_all,  // [T, 576]
     const float * __restrict__ norm_w,  // [512]
     const int32_t * __restrict__ pos,   // [T]
-    void * __restrict__ kv_cache,       // [max_ctx, 576] (18 BlockQ8_0 or 576 __half)
+    void * __restrict__ kv_cache,       // [max_ctx, 576] (MlaKv576Q8Pos, MlaKv576Q4Pos, or 576 __half)
     float rms_eps, float rope_freq_base) {
 
     __shared__ float s_buf[576];
@@ -1089,7 +1098,7 @@ __global__ void mla_kv_norm_rope_write_576_kernel(
     __syncthreads();
 
     const int p = pos[t];
-    if constexpr (KV_Q8_0) {
+    if constexpr (KV_TYPE == KvCacheType::Q8_0) {
         // 18 Q8_0 blocks (576 / 32 = 18) stored in 64B-aligned MlaKv576Q8Pos!
         MlaKv576Q8Pos & dst = static_cast<MlaKv576Q8Pos *>(kv_cache)[p];
         for (int b = warp; b < 18; b += 8) {
@@ -1102,6 +1111,27 @@ __global__ void mla_kv_norm_rope_write_576_kernel(
                 dst.d[b] = *reinterpret_cast<uint16_t *>(&dh);
             }
             dst.qs[b * 32 + lane] = static_cast<int8_t>(__float2int_rn(v * inv_d));
+        }
+    } else if constexpr (KV_TYPE == KvCacheType::Q4_0) {
+        // 18 SoA Q4_0 blocks stored in 64B-aligned MlaKv576Q4Pos (matches CpuMlaKv576Q4Pos!)
+        MlaKv576Q4Pos & dst = static_cast<MlaKv576Q4Pos *>(kv_cache)[p];
+        for (int b = warp; b < 18; b += 8) {
+            const float v = s_buf[b * 32 + lane];
+            const float amax = __shfl_sync(0xffffffffu, warp_max(fabsf(v)), 0);
+            const float d = amax * (1.0f / 7.0f);
+            const float inv_d = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+            int qi = __float2int_rn(v * inv_d) + 8;
+            if (qi < 1)  qi = 1;
+            if (qi > 15) qi = 15;
+            const uint32_t q    = static_cast<uint32_t>(qi);
+            const uint32_t q_hi = __shfl_sync(0xffffffffu, q, (lane + 16) & 31);
+            if (lane == 0) {
+                __half dh = __float2half_rn(d);
+                dst.d[b] = *reinterpret_cast<uint16_t *>(&dh);
+            }
+            if (lane < 16) {
+                dst.qs[b * 16 + lane] = static_cast<uint8_t>((q & 0xFu) | (q_hi << 4));
+            }
         }
     } else {
         __half * dst = static_cast<__half *>(kv_cache) + static_cast<size_t>(p) * 576;
@@ -1163,7 +1193,7 @@ __global__ void batched_head_proj_f16_gemv_kernel(
     if (lane == 0) y[(static_cast<size_t>(t) * n_heads + h) * M + row] = acc;
 }
 
-template <bool KV_Q8_0, typename OutT>
+template <KvCacheType KV_TYPE, typename OutT>
 __global__ void mla_dequant_kv576_tile_kernel(
     const void * __restrict__ kv_cache,
     OutT *       __restrict__ out_tile, // [kc, 576]
@@ -1175,7 +1205,7 @@ __global__ void mla_dequant_kv576_tile_kernel(
     const int tid = threadIdx.x; // 0..255
     OutT * dst = out_tile + static_cast<size_t>(row) * 576;
 
-    if constexpr (KV_Q8_0) {
+    if constexpr (KV_TYPE == KvCacheType::Q8_0) {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         const MlaKv576Q8Pos & kv = static_cast<const MlaKv576Q8Pos *>(kv_cache)[p];
@@ -1193,6 +1223,20 @@ __global__ void mla_dequant_kv576_tile_kernel(
             } else {
                 dst[b * 32 + lane] = sc * static_cast<float>(__ldg(&kv.qs[b * 32 + lane]));
             }
+        }
+    } else if constexpr (KV_TYPE == KvCacheType::Q4_0) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const MlaKv576Q4Pos & kv = static_cast<const MlaKv576Q4Pos *>(kv_cache)[p];
+        for (int b = warp; b < 18; b += 8) {
+            __half dh;
+            *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kv.d[b]);
+            const float sc = __half2float(dh);
+            const uint8_t qb = __ldg(&kv.qs[b * 16 + (lane & 15)]);
+            const int q = (lane < 16) ? static_cast<int>(qb & 0xFu) : static_cast<int>(qb >> 4);
+            const float val = sc * static_cast<float>(q - 8);
+            if constexpr (std::is_same_v<OutT, __half>) dst[b * 32 + lane] = __float2half_rn(val);
+            else dst[b * 32 + lane] = val;
         }
     } else {
         const __half * src = static_cast<const __half *>(kv_cache) + static_cast<size_t>(p) * 576;
@@ -1579,7 +1623,7 @@ __global__ void mla_mqa_d512_reduce_fast_kernel(
 }
 
 // Zero-bank-conflict stride-32 Multi-Head-Shared Split-K RoPE-576 MLA Decode (P_TILE=8, H_PER_BLK=16)
-template <bool KV_Q8_0, int SPLITS, int H_PER_BLK>
+template <KvCacheType KV_TYPE, int SPLITS, int H_PER_BLK>
 __global__ __launch_bounds__(512) void mla_mqa_d576_decode_shared_kernel(
     const float *   __restrict__ q576,     // [T, n_heads, 576]
     const void *    __restrict__ kv_cache, // [max_ctx, 576]
@@ -1589,7 +1633,7 @@ __global__ __launch_bounds__(512) void mla_mqa_d576_decode_shared_kernel(
     float *         __restrict__ part_o,   // [T, n_heads, SPLITS, 512]
     int n_heads, float scale) {
 
-    constexpr int P_TILE = 8; // 8 * 576 * 4 B = 18.4 KB smem; 8 * 18 = 144 Q8_0 blocks / 16 warps = 9 exact!
+    constexpr int P_TILE = 8; // 8 * 576 * 4 B = 18.4 KB smem; 8 * 18 = 144 Q8_0/Q4_0 blocks / 16 warps = 9 exact!
     __shared__ float s_kv[P_TILE][576];
 
     const int h0   = blockIdx.x * H_PER_BLK;
@@ -1623,16 +1667,29 @@ __global__ __launch_bounds__(512) void mla_mqa_d576_decode_shared_kernel(
 
     for (int p = p0; p < p1; p += P_TILE) {
         const int n_p = (p + P_TILE < p1) ? P_TILE : (p1 - p);
-        if constexpr (KV_Q8_0) {
+        if constexpr (KV_TYPE == KvCacheType::Q8_0) {
             const int tot_blk = n_p * 18;
-            const BlockQ8_0 * kb_base = static_cast<const BlockQ8_0 *>(kv_cache) + static_cast<size_t>(p) * 18;
+            const MlaKv576Q8Pos * kv_base = static_cast<const MlaKv576Q8Pos *>(kv_cache) + p;
             for (int idx = warp; idx < tot_blk; idx += H_PER_BLK) {
                 const int pi = (idx * 3641) >> 16; // exact idx / 18 for 0 <= idx < 180
                 const int b  = idx - pi * 18;
-                const BlockQ8_0 & kb = kb_base[idx];
+                const MlaKv576Q8Pos & kv = kv_base[pi];
                 __half dh;
-                *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kb.d);
-                s_kv[pi][b * 32 + lane] = __half2float(dh) * static_cast<float>(__ldg(&kb.qs[lane]));
+                *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kv.d[b]);
+                s_kv[pi][b * 32 + lane] = __half2float(dh) * static_cast<float>(__ldg(&kv.qs[b * 32 + lane]));
+            }
+        } else if constexpr (KV_TYPE == KvCacheType::Q4_0) {
+            const int tot_blk = n_p * 18;
+            const MlaKv576Q4Pos * kv_base = static_cast<const MlaKv576Q4Pos *>(kv_cache) + p;
+            for (int idx = warp; idx < tot_blk; idx += H_PER_BLK) {
+                const int pi = (idx * 3641) >> 16;
+                const int b  = idx - pi * 18;
+                const MlaKv576Q4Pos & kv = kv_base[pi];
+                __half dh;
+                *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kv.d[b]);
+                const uint8_t qb = __ldg(&kv.qs[b * 16 + (lane & 15)]);
+                const int q = (lane < 16) ? static_cast<int>(qb & 0xFu) : static_cast<int>(qb >> 4);
+                s_kv[pi][b * 32 + lane] = __half2float(dh) * static_cast<float>(q - 8);
             }
         } else {
             const int tot_u2 = n_p * 144;
@@ -1684,10 +1741,10 @@ __global__ __launch_bounds__(512) void mla_mqa_d576_decode_shared_kernel(
 }
 
 // Zero-bank-conflict stride-32 Joint T=2 MTP Split-K RoPE-576 MLA Decode (P_TILE=8, 8 heads x 2 tokens = 16 warps!)
-template <bool KV_Q8_0, int SPLITS>
+template <KvCacheType KV_TYPE, int SPLITS>
 __global__ __launch_bounds__(512) void mla_mqa_d576_decode_shared_t2_kernel(
     const float *   __restrict__ q576,     // [2, n_heads, 576]
-    const void *    __restrict__ kv_cache, // [max_ctx, 576] (Q8_0 or F16)
+    const void *    __restrict__ kv_cache, // [max_ctx, 576] (Q8_0, Q4_0, or F16)
     const int32_t * __restrict__ pos,      // [2]
     float *         __restrict__ part_m,   // [2, n_heads, SPLITS]
     float *         __restrict__ part_l,   // [2, n_heads, SPLITS]
@@ -1732,16 +1789,29 @@ __global__ __launch_bounds__(512) void mla_mqa_d576_decode_shared_t2_kernel(
 
     for (int p = p0; p < p1; p += P_TILE) {
         const int n_p = (p + P_TILE < p1) ? P_TILE : (p1 - p);
-        if constexpr (KV_Q8_0) {
+        if constexpr (KV_TYPE == KvCacheType::Q8_0) {
             const int tot_blk = n_p * 18;
-            const BlockQ8_0 * kb_base = static_cast<const BlockQ8_0 *>(kv_cache) + static_cast<size_t>(p) * 18;
+            const MlaKv576Q8Pos * kv_base = static_cast<const MlaKv576Q8Pos *>(kv_cache) + p;
             for (int idx = warp; idx < tot_blk; idx += 16) {
-                const int pi = (idx * 3641) >> 16; // exact idx / 18 for 0 <= idx < 180
+                const int pi = (idx * 3641) >> 16;
                 const int b  = idx - pi * 18;
-                const BlockQ8_0 & kb = kb_base[idx];
+                const MlaKv576Q8Pos & kv = kv_base[pi];
                 __half dh;
-                *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kb.d);
-                s_kv[pi][b * 32 + lane] = __half2float(dh) * static_cast<float>(__ldg(&kb.qs[lane]));
+                *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kv.d[b]);
+                s_kv[pi][b * 32 + lane] = __half2float(dh) * static_cast<float>(__ldg(&kv.qs[b * 32 + lane]));
+            }
+        } else if constexpr (KV_TYPE == KvCacheType::Q4_0) {
+            const int tot_blk = n_p * 18;
+            const MlaKv576Q4Pos * kv_base = static_cast<const MlaKv576Q4Pos *>(kv_cache) + p;
+            for (int idx = warp; idx < tot_blk; idx += 16) {
+                const int pi = (idx * 3641) >> 16;
+                const int b  = idx - pi * 18;
+                const MlaKv576Q4Pos & kv = kv_base[pi];
+                __half dh;
+                *reinterpret_cast<uint16_t *>(&dh) = __ldg(&kv.d[b]);
+                const uint8_t qb = __ldg(&kv.qs[b * 16 + (lane & 15)]);
+                const int q = (lane < 16) ? static_cast<int>(qb & 0xFu) : static_cast<int>(qb >> 4);
+                s_kv[pi][b * 32 + lane] = __half2float(dh) * static_cast<float>(q - 8);
             }
         } else {
             const int tot_u2 = n_p * 144;
@@ -1961,13 +2031,16 @@ void launch_mla_rope_split_q(
 
 void launch_mla_kv_norm_rope_write_576(
     const float * d_kv_all, const float * d_norm_w, const int32_t * d_pos,
-    void * d_kv_cache, bool kv_is_q8_0,
+    void * d_kv_cache, KvCacheType kv_type,
     int T, float rms_eps, float rope_freq_base, cudaStream_t stream) {
-    if (kv_is_q8_0) {
-        mla_kv_norm_rope_write_576_kernel<true><<<T, 256, 0, stream>>>(
+    if (kv_type == KvCacheType::Q8_0) {
+        mla_kv_norm_rope_write_576_kernel<KvCacheType::Q8_0><<<T, 256, 0, stream>>>(
+            d_kv_all, d_norm_w, d_pos, d_kv_cache, rms_eps, rope_freq_base);
+    } else if (kv_type == KvCacheType::Q4_0) {
+        mla_kv_norm_rope_write_576_kernel<KvCacheType::Q4_0><<<T, 256, 0, stream>>>(
             d_kv_all, d_norm_w, d_pos, d_kv_cache, rms_eps, rope_freq_base);
     } else {
-        mla_kv_norm_rope_write_576_kernel<false><<<T, 256, 0, stream>>>(
+        mla_kv_norm_rope_write_576_kernel<KvCacheType::F16><<<T, 256, 0, stream>>>(
             d_kv_all, d_norm_w, d_pos, d_kv_cache, rms_eps, rope_freq_base);
     }
 }
@@ -2094,7 +2167,7 @@ void launch_batched_head_proj_f16(
 }
 
 void launch_mla_attn_d576_v512(
-    const float * d_q576, const void * d_kv_cache, bool kv_is_q8_0,
+    const float * d_q576, const void * d_kv_cache, KvCacheType kv_type,
     const int32_t * d_pos, float * d_out, void * d_scratch,
     int T, int n_heads, float scale, cudaStream_t stream,
     cublasHandle_t cublas, size_t scratch_bytes, int kv_len_max) {
@@ -2144,10 +2217,12 @@ void launch_mla_attn_d576_v512(
 
                     for (int k0 = 0; k0 < kv_len_max; k0 += K_TILE) {
                         const int kc = (k0 + K_TILE < kv_len_max) ? K_TILE : (kv_len_max - k0);
-                        if (kv_is_q8_0) {
-                            mla_dequant_kv576_tile_kernel<true, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
+                        if (kv_type == KvCacheType::Q8_0) {
+                            mla_dequant_kv576_tile_kernel<KvCacheType::Q8_0, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
+                        } else if (kv_type == KvCacheType::Q4_0) {
+                            mla_dequant_kv576_tile_kernel<KvCacheType::Q4_0, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
                         } else {
-                            mla_dequant_kv576_tile_kernel<false, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
+                            mla_dequant_kv576_tile_kernel<KvCacheType::F16, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
                         }
 
                         cublasGemmEx(
@@ -2218,10 +2293,12 @@ void launch_mla_attn_d576_v512(
 
                     for (int k0 = 0; k0 < kv_len_max; k0 += K_TILE) {
                         const int kc = (k0 + K_TILE < kv_len_max) ? K_TILE : (kv_len_max - k0);
-                        if (kv_is_q8_0) {
-                            mla_dequant_kv576_tile_kernel<true, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
+                        if (kv_type == KvCacheType::Q8_0) {
+                            mla_dequant_kv576_tile_kernel<KvCacheType::Q8_0, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
+                        } else if (kv_type == KvCacheType::Q4_0) {
+                            mla_dequant_kv576_tile_kernel<KvCacheType::Q4_0, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
                         } else {
-                            mla_dequant_kv576_tile_kernel<false, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
+                            mla_dequant_kv576_tile_kernel<KvCacheType::F16, __half><<<kc, 256, 0, stream>>>(d_kv_cache, d_k16, k0, kc);
                         }
 
                         cublasHgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -2282,10 +2359,12 @@ void launch_mla_attn_d576_v512(
 
                     for (int k0 = 0; k0 < kv_len_max; k0 += K_TILE) {
                         const int kc = (k0 + K_TILE < kv_len_max) ? K_TILE : (kv_len_max - k0);
-                        if (kv_is_q8_0) {
-                            mla_dequant_kv576_tile_kernel<true, float><<<kc, 256, 0, stream>>>(d_kv_cache, d_k32, k0, kc);
+                        if (kv_type == KvCacheType::Q8_0) {
+                            mla_dequant_kv576_tile_kernel<KvCacheType::Q8_0, float><<<kc, 256, 0, stream>>>(d_kv_cache, d_k32, k0, kc);
+                        } else if (kv_type == KvCacheType::Q4_0) {
+                            mla_dequant_kv576_tile_kernel<KvCacheType::Q4_0, float><<<kc, 256, 0, stream>>>(d_kv_cache, d_k32, k0, kc);
                         } else {
-                            mla_dequant_kv576_tile_kernel<false, float><<<kc, 256, 0, stream>>>(d_kv_cache, d_k32, k0, kc);
+                            mla_dequant_kv576_tile_kernel<KvCacheType::F16, float><<<kc, 256, 0, stream>>>(d_kv_cache, d_k32, k0, kc);
                         }
 
                         cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -2311,9 +2390,10 @@ void launch_mla_attn_d576_v512(
         }
     }
 
-    // Multi-Head-Shared Split-K Decode (Coalesced LDG.128 Q8_0 dp4a + Tile-Softmax!)
+    // Multi-Head-Shared Split-K Decode (Coalesced LDG.128 Q8_0 dp4a + Tile-Softmax, or Shared Q4_0/F16!)
     // Slice T if needed so part_m/part_l/part_o never exceed scratch_bytes!
-    const int S_eff = (kv_is_q8_0 && n_heads <= 16) ? 128 : 64;
+    const bool is_q8 = (kv_type == KvCacheType::Q8_0);
+    const int S_eff = (is_q8 && n_heads <= 16) ? 128 : 64;
     const size_t bytes_per_t = static_cast<size_t>(n_heads) * S_eff * (512 + 2) * sizeof(float);
     const int max_t_slice = (scratch_bytes >= bytes_per_t && bytes_per_t > 0)
         ? std::max(1, static_cast<int>(scratch_bytes / bytes_per_t))
@@ -2325,7 +2405,7 @@ void launch_mla_attn_d576_v512(
         const int32_t * p_sub = d_pos  + t0;
         float *         o_sub = d_out  + static_cast<size_t>(t0) * n_heads * 512;
 
-        if (kv_is_q8_0) {
+        if (is_q8) {
             if (n_heads <= 16) {
                 constexpr int S = 128;
                 const size_t n_slots = static_cast<size_t>(tc) * n_heads * S;
@@ -2370,14 +2450,24 @@ void launch_mla_attn_d576_v512(
             constexpr int H_PER_BLK = 8;
             dim3 grid((n_heads + H_PER_BLK - 1) / H_PER_BLK, S);
             dim3 block(32, 16);
-            mla_mqa_d576_decode_shared_t2_kernel<false, S><<<grid, block, 0, stream>>>(
-                q_sub, d_kv_cache, p_sub, pm, pl, po, n_heads, scale);
+            if (kv_type == KvCacheType::Q4_0) {
+                mla_mqa_d576_decode_shared_t2_kernel<KvCacheType::Q4_0, S><<<grid, block, 0, stream>>>(
+                    q_sub, d_kv_cache, p_sub, pm, pl, po, n_heads, scale);
+            } else {
+                mla_mqa_d576_decode_shared_t2_kernel<KvCacheType::F16, S><<<grid, block, 0, stream>>>(
+                    q_sub, d_kv_cache, p_sub, pm, pl, po, n_heads, scale);
+            }
         } else {
             constexpr int H_PER_BLK = 16;
             dim3 grid((n_heads + H_PER_BLK - 1) / H_PER_BLK, S, tc);
             dim3 block(32, H_PER_BLK);
-            mla_mqa_d576_decode_shared_kernel<false, S, H_PER_BLK><<<grid, block, 0, stream>>>(
-                q_sub, d_kv_cache, p_sub, pm, pl, po, n_heads, scale);
+            if (kv_type == KvCacheType::Q4_0) {
+                mla_mqa_d576_decode_shared_kernel<KvCacheType::Q4_0, S, H_PER_BLK><<<grid, block, 0, stream>>>(
+                    q_sub, d_kv_cache, p_sub, pm, pl, po, n_heads, scale);
+            } else {
+                mla_mqa_d576_decode_shared_kernel<KvCacheType::F16, S, H_PER_BLK><<<grid, block, 0, stream>>>(
+                    q_sub, d_kv_cache, p_sub, pm, pl, po, n_heads, scale);
+            }
         }
         mla_mqa_d512_reduce_strided_kernel<S><<<dim3(n_heads, tc), 32, 0, stream>>>(pm, pl, po, o_sub, n_heads);
     }

@@ -3,7 +3,8 @@
 #include "core/device.h"
 #include "gguf/loader.h"
 #include "gguf/sharded.h"
-#include "models/maxwell_moe.h" // LayerHook
+#include "core/model_interface.h"
+#include "models/qwen4exp_config.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -12,60 +13,6 @@
 #include <vector>
 
 namespace rookery {
-
-struct Qwen4ExpConfig {
-    int   n_layers             = 48;
-    int   n_embd               = 2560;
-    int   n_vocab              = 248320;
-    int   n_head               = 24;
-    int   n_head_kv            = 2;
-    int   head_dim             = 256;
-    int   rope_dim             = 64;
-    float rope_freq_base       = 10000000.0f;
-    float rms_eps              = 1e-6f;
-
-    // GDN linear-attention
-    int   ssm_d_conv           = 4;
-    int   ssm_d_state          = 128;
-    int   ssm_n_group          = 16;   // n_k_heads
-    int   ssm_dt_rank          = 48;   // n_v_heads
-    int   ssm_d_inner          = 6144; // n_v_heads * 128
-    int   full_attn_interval   = 4;
-
-    // MoE
-    int   n_expert             = 512;
-    int   n_expert_used        = 10;
-    int   n_ff_exp             = 640;
-    int   n_ff_shexp           = 640;
-    float expert_weights_scale = 1.0f;
-
-    // Low-rank mHC
-    int   hc_mult              = 4;
-    int   hc_low_rank          = 320;
-
-    // QSA sparse indexer
-    int   idx_n_head           = 4;
-    int   idx_head_dim         = 128;
-    int   idx_top_k            = 2048;
-    int   idx_kpool            = 4;
-
-    // PLE n-gram Engram (host RAM mmap'd Q8_0 table!)
-    int   ple_ngram_size       = 3;
-    int   ple_heads_per_ngram  = 8;
-    int   ple_n_heads          = 16;
-    int   ple_head_dim         = 160;
-    int   ple_conv_kernel      = 4;
-    int32_t ple_eos_token_id   = 248044;
-    std::vector<uint64_t> ple_multipliers;
-    std::vector<uint64_t> ple_head_offsets;
-    std::vector<uint64_t> ple_head_vocab_sizes;
-
-    int   max_ctx              = 262144;
-    bool  kv_q8_0              = true;
-
-    std::vector<bool> is_recr; // [n_layers]: true = GDN, false = Full QSA
-    std::vector<bool> is_ple;  // [n_layers]: true on blk.1
-};
 
 struct Qwen4LayerWeights {
     int  device  = 0;
@@ -110,15 +57,17 @@ public:
               int max_ctx = 65536,
               bool kv_q8_0 = true);
 
+    void load(const std::string & gguf_path,
+              const std::vector<int> & gpu_ids,
+              const std::vector<float> & split_weights,
+              int max_ctx,
+              KvCacheType kv_type) {
+        load(gguf_path, gpu_ids, split_weights, max_ctx, kv_type != KvCacheType::F16);
+    }
+
     void reset_state();
 
-    struct StateCheckpoint {
-        int pos = 0;
-        std::vector<std::vector<float>> gdn_conv;
-        std::vector<std::vector<float>> gdn_ssm;
-        std::vector<std::vector<float>> ple_conv;
-        std::vector<int32_t>            prev_tokens; // token history [0..pos-1] for PLE n-gram hashing
-    };
+    using StateCheckpoint = Qwen4ExpStateCheckpoint;
     void save_checkpoint(StateCheckpoint & out, int pos) const;
     void restore_checkpoint(const StateCheckpoint & cp);
 
@@ -213,9 +162,7 @@ private:
 
     Qwen4ExpConfig                   cfg_;
     ShardedGguf                      sg_;            // Kept open for mmap'd host-RAM PLE table!
-    const uint8_t *                  ple_tbl_bytes_ = nullptr;
-    size_t                           ple_row_bytes_ = 0;
-    float                            ple_scale_     = 1.0f;
+    Qwen4PleHostTable                ple_tbl_;
     std::vector<int32_t>             token_history_; // [max_ctx] for PLE predecessor lookup
     std::vector<float>               h_ple_buf_;
 

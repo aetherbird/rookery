@@ -3,6 +3,7 @@
 #include "cpu/cpu_kernels.h"
 #include "cpu/cpu_pool.h"
 #include "gguf/sharded.h"
+#include "models/gemma4_config.h"
 
 #include <cstdint>
 #include <string>
@@ -14,37 +15,7 @@ struct LayerHook;
 
 namespace cpu {
 
-struct Gemma4CpuConfig {
-    int   n_layers              = 42;
-    int   n_embd                = 2560;
-    int   n_vocab               = 262144;
-    int   n_head                = 8;
-    int   head_dim_full         = 512;
-    int   head_dim_swa          = 256;
-    int   rope_dim_full         = 512;
-    int   rope_dim_swa          = 256;
-    float rope_freq_base_full   = 1000000.0f;
-    float rope_freq_base_swa    = 10000.0f;
-    float rms_eps               = 1e-6f;
-    int   sliding_window        = 512;
-    int   shared_kv_layers      = 0;
-    int   n_layer_kv_from_start = 42;
-    int   n_embd_per_layer      = 0;
-    int   n_expert              = 0;
-    int   n_expert_used         = 0;
-    int   n_ff_exp              = 0;
-    float final_logit_softcap   = 30.0f;
-    int         max_ctx         = 8192;
-    int         swa_slots       = 2048;
-    KvCacheType kv_type         = KvCacheType::Q8_0;
-    bool        kv_q8_0         = true;
-    bool        tied_embeddings = true;
-
-    std::vector<int>  n_head_kv;  // [n_layers]
-    std::vector<int>  n_ff;       // [n_layers]
-    std::vector<bool> is_swa;     // [n_layers]
-    std::vector<int>  kv_source;  // [n_layers]
-};
+using Gemma4CpuConfig = rookery::Gemma4Config;
 
 struct Gemma4CpuLayer {
     bool is_swa    = true;
@@ -72,6 +43,10 @@ struct Gemma4CpuLayer {
     CpuTensor ffn_gate_up_exps;
     CpuTensor ffn_gate_exps, ffn_up_exps, ffn_down_exps;
     CpuTensor ffn_down_exps_scale;
+
+    // Optional additive Residual Expert Bank (ResMoE)
+    CpuTensor res_moe_gate_inp;
+    CpuTensor res_moe_gate_exps, res_moe_up_exps, res_moe_down_exps;
 
     // Per-Layer Embedding (PLE) gating block
     CpuTensor per_layer_inp_gate;
@@ -106,7 +81,7 @@ public:
     void reset_state();
 
     bool has_mtp() const { return false; }
-    void set_layer_hook(LayerHook * /*hook*/) {}
+    void set_layer_hook(LayerHook * hook) { hook_ = hook; }
     void warmup_decode_graphs() {}
 
     // Safe prefix rollback limit due to SWA ring buffer capacity.
@@ -136,6 +111,7 @@ private:
     ShardedGguf                 sg_; // owns mmap backing all zero-copy CpuTensors!
     Gemma4CpuConfig             cfg_;
     ThreadPool                  pool_;
+    LayerHook *                 hook_ = nullptr;
 
     CpuTensor                   tok_embd_;
     CpuTensor                   per_layer_tok_embd_;
@@ -158,6 +134,10 @@ private:
     std::vector<CpuActQ8_0> ffn_q8_;
     std::vector<int32_t> top_ids_;
     std::vector<float>   top_w_;
+    std::vector<float>   res_router_logits_;
+    std::vector<int32_t> res_top_ids_;
+    std::vector<float>   res_top_w_;
+    std::vector<float>   res_moe_out_;
 
     // PLE scratch
     std::vector<float> ple_raw_, ple_proj_, ple_buf_, ple_gate_;

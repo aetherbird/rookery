@@ -116,6 +116,16 @@ def dequant_gguf_tensor(raw_bytes: bytes, dims: list[int], tt: int) -> torch.Ten
                 out[:, 128 * n128 + l + 64] = (d[:, 0] * sc_s[:, is_idx + 4]) * q3
                 out[:, 128 * n128 + l + 96] = (d[:, 0] * sc_s[:, is_idx + 6]) * q4
         arr = out.reshape(ne)
+    elif tt == 20:  # IQ4_NL: 32 elems/block, 18 bytes/block (f16 d, u8 qs[16] nibbles -> kvalues_iq4nl)
+        kvals = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+        nblk = ne // 32
+        raw = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(nblk, 18)
+        d = raw[:, 0:2].copy().view(np.float16).astype(np.float32)
+        qs = raw[:, 2:18]
+        out = np.empty((nblk, 32), dtype=np.float32)
+        out[:, :16] = d * kvals[qs & 0x0F]
+        out[:, 16:] = d * kvals[qs >> 4]
+        arr = out.reshape(ne)
     else:
         raise ValueError(f"Unsupported GGUF tensor type {tt}")
     # GGUF dims are innermost-first; reverse for C/PyTorch row-major shape
@@ -144,7 +154,7 @@ def load_gguf_subset(gguf_path: str, prefixes: tuple[str, ...], exact: tuple[str
             return [read_val(f, et) for _ in range(cnt)]
         raise ValueError(t)
 
-    bsize = {0: (1, 4), 1: (1, 2), 30: (1, 2), 6: (32, 22), 8: (32, 34), 12: (256, 144), 14: (256, 210)}
+    bsize = {0: (1, 4), 1: (1, 2), 30: (1, 2), 6: (32, 22), 8: (32, 34), 12: (256, 144), 14: (256, 210), 20: (32, 18)}
     with open(gguf_path, "rb") as f:
         assert f.read(4) == b"GGUF"
         f.read(4)
@@ -224,7 +234,7 @@ class FrozenBailing3MlaMoeLayer(nn.Module):
         super().__init__()
         pfx = f"blk.{layer_idx}."
         self.n_head = int(kv.get("bailingmoe3.attention.head_count", 16))
-        self.q_lora = int(kv.get("bailingmoe3.attention.q_lora_rank", 256))
+        self.q_lora = int(kv.get("bailingmoe3.attention.q_lora_rank", 0))
         self.kv_lora = int(kv.get("bailingmoe3.attention.kv_lora_rank", 512))
         self.rope_dim = int(kv.get("bailingmoe3.rope.dimension_count", 64))
         self.qk_head_dim = int(kv.get("bailingmoe3.attention.key_length_mla", 192))
@@ -244,9 +254,16 @@ class FrozenBailing3MlaMoeLayer(nn.Module):
 
         reg("attn_norm", tensors[pfx + "attn_norm.weight"], torch.float32)
         reg("ffn_norm", tensors[pfx + "ffn_norm.weight"], torch.float32)
-        reg("wq_a", tensors[pfx + "attn_q_a.weight"])
-        reg("wq_a_norm", tensors[pfx + "attn_q_a_norm.weight"], torch.float32)
-        reg("wq_b", tensors[pfx + "attn_q_b.weight"])
+        if (pfx + "attn_q_a.weight") in tensors:
+            reg("wq_a", tensors[pfx + "attn_q_a.weight"])
+            reg("wq_a_norm", tensors[pfx + "attn_q_a_norm.weight"], torch.float32)
+            reg("wq_b", tensors[pfx + "attn_q_b.weight"])
+            self.wq = None
+        else:
+            reg("wq", tensors[pfx + "attn_q.weight"])
+            self.wq_a = None
+            self.wq_a_norm = None
+            self.wq_b = None
         reg("wkv_a", tensors[pfx + "attn_kv_a_mqa.weight"])
         reg("wkv_a_norm", tensors[pfx + "attn_kv_a_norm.weight"], torch.float32)
         reg("wk_b", tensors[pfx + "attn_k_b.weight"])  # [16, 512, 128]
@@ -308,12 +325,15 @@ class FrozenBailing3MlaMoeLayer(nn.Module):
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         # h: [B, S, d_embd] float32
         B, S, D = h.shape
-        dt = self.wq_a.dtype
+        dt = self.wkv_a.dtype
 
         # 1. Absorbed RoPE-576 MLA Full Causal Attention
         xn = rmsnorm(h, self.attn_norm, self.rms_eps).to(dt)
-        qr = rmsnorm(F.linear(xn, self.wq_a), self.wq_a_norm, self.rms_eps).to(dt)
-        q_all = F.linear(qr, self.wq_b).view(B, S, self.n_head, self.qk_head_dim)
+        if self.wq_a is not None:
+            qr = rmsnorm(F.linear(xn, self.wq_a), self.wq_a_norm, self.rms_eps).to(dt)
+            q_all = F.linear(qr, self.wq_b).view(B, S, self.n_head, self.qk_head_dim)
+        else:
+            q_all = F.linear(xn, self.wq).view(B, S, self.n_head, self.qk_head_dim)
         q_nope = q_all[..., : self.qk_nope]  # [B, S, H, 128]
         q_pe = self._apply_rope(q_all[..., self.qk_nope :])  # [B, S, H, 64]
 
@@ -706,6 +726,355 @@ class FrozenSenseNovaGqaLayer(nn.Module):
         return h
 
 
+class FrozenGemma4MoeLayer(nn.Module):
+    """Exact PyTorch replica of Gemma-4-26B-A4B full-attention (k_eq_v) + dense+128-expert GeGLU MoE layer."""
+
+    def __init__(self, kv: dict, tensors: dict, blk_pfx: str, device: torch.device, dtype=torch.float16):
+        super().__init__()
+        apfx = "gemma4."
+        self.H = int(kv.get(apfx + "embedding_length", 2816))
+        self.head_dim = int(tensors[blk_pfx + "attn_q_norm.weight"].shape[0])
+        self.n_head = int(tensors[blk_pfx + "attn_q.weight"].shape[0]) // self.head_dim
+        self.n_kv = int(tensors[blk_pfx + "attn_k.weight"].shape[0]) // self.head_dim
+        self.rope_dim = int(kv.get(apfx + "rope.dimension_count", self.head_dim))
+        self.rope_base = float(kv.get(apfx + "rope.freq_base", 1000000.0))
+        self.rms_eps = float(kv.get(apfx + "attention.layer_norm_rms_epsilon", 1e-6))
+        self.n_expert = int(kv.get(apfx + "expert_count", 128))
+        self.n_expert_used = int(kv.get(apfx + "expert_used_count", 8))
+        self.ff_exp = int(kv.get(apfx + "expert_feed_forward_length", 704))
+        self.logit_softcap = float(kv.get(apfx + "final_logit_softcapping", 30.0))
+
+        half_r = self.rope_dim // 2
+        freqs = torch.tensor(
+            [self.rope_base ** (-2.0 * i / float(self.rope_dim)) for i in range(half_r)],
+            device=device,
+            dtype=torch.float32,
+        )
+        rf_t = tensors.get(blk_pfx + "rope_freqs.weight", tensors.get("rope_freqs.weight"))
+        if rf_t is not None:
+            rf = rf_t[:half_r].to(device=device, dtype=torch.float32)
+            inv_freq = torch.where(rf <= 1e20, freqs / rf.clamp(min=1e-12), torch.zeros_like(freqs))
+        else:
+            inv_freq = freqs
+        self.register_buffer("inv_freq", inv_freq)
+
+        def reg(name, t, dt=dtype):
+            self.register_buffer(name, t.to(device=device, dtype=dt))
+
+        reg("attn_norm", tensors[blk_pfx + "attn_norm.weight"], torch.float32)
+        reg("post_attn_norm", tensors[blk_pfx + "post_attention_norm.weight"], torch.float32)
+        reg("wq", tensors[blk_pfx + "attn_q.weight"])
+        reg("wk", tensors[blk_pfx + "attn_k.weight"])
+        if (blk_pfx + "attn_v.weight") in tensors:
+            reg("wv", tensors[blk_pfx + "attn_v.weight"])
+        else:
+            self.wv = None
+        reg("wo", tensors[blk_pfx + "attn_output.weight"])
+        reg("q_norm", tensors[blk_pfx + "attn_q_norm.weight"], torch.float32)
+        reg("k_norm", tensors[blk_pfx + "attn_k_norm.weight"], torch.float32)
+
+        reg("ffn_norm", tensors[blk_pfx + "ffn_norm.weight"], torch.float32)
+        reg("ffn_gate", tensors[blk_pfx + "ffn_gate.weight"])
+        reg("ffn_up", tensors[blk_pfx + "ffn_up.weight"])
+        reg("ffn_down", tensors[blk_pfx + "ffn_down.weight"])
+        reg("ffn_post_norm_1", tensors[blk_pfx + "post_ffw_norm_1.weight"], torch.float32)
+
+        reg("router_w", tensors[blk_pfx + "ffn_gate_inp.weight"], torch.float32)
+        reg("gate_inp_scale", tensors[blk_pfx + "ffn_gate_inp.scale"], torch.float32)
+        reg("pre_ffw_norm_2", tensors[blk_pfx + "pre_ffw_norm_2.weight"], torch.float32)
+        reg("ffn_post_norm_2", tensors[blk_pfx + "post_ffw_norm_2.weight"], torch.float32)
+        reg("ffn_post_norm", tensors[blk_pfx + "post_ffw_norm.weight"], torch.float32)
+
+        if (blk_pfx + "ffn_gate_up_exps.weight") in tensors:
+            reg("gu_exps", tensors[blk_pfx + "ffn_gate_up_exps.weight"])
+            self.gate_exps = None
+            self.up_exps = None
+        else:
+            self.gu_exps = None
+            reg("gate_exps", tensors[blk_pfx + "ffn_gate_exps.weight"])
+            reg("up_exps", tensors[blk_pfx + "ffn_up_exps.weight"])
+        reg("dn_exps", tensors[blk_pfx + "ffn_down_exps.weight"])
+        if (blk_pfx + "ffn_down_exps.scale") in tensors:
+            reg("down_exps_scale", tensors[blk_pfx + "ffn_down_exps.scale"], torch.float32)
+        else:
+            self.down_exps_scale = None
+        if (blk_pfx + "layer_output_scale.weight") in tensors:
+            reg("layer_output_scale", tensors[blk_pfx + "layer_output_scale.weight"].reshape(1), torch.float32)
+        else:
+            self.layer_output_scale = None
+
+    def _apply_rope(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, S, n_h, head_dim] float32; NeoX half-split across head_dim/2 using inv_freq[0:rope_dim/2]
+        S = x.shape[1]
+        half_d = self.head_dim // 2
+        half_r = self.rope_dim // 2
+        pos = torch.arange(S, device=x.device, dtype=torch.float32)
+        ang = pos[:, None] * self.inv_freq[None, :]
+        c = torch.cos(ang)[None, :, None, :]
+        s = torch.sin(ang)[None, :, None, :]
+        x0 = x[..., :half_r]
+        x1 = x[..., half_d : half_d + half_r]
+        y0 = x0 * c - x1 * s
+        y1 = x0 * s + x1 * c
+        if half_r < half_d:
+            return torch.cat([y0, x[..., half_r:half_d], y1, x[..., half_d + half_r :]], dim=-1)
+        return torch.cat([y0, y1], dim=-1)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        B, S, H = h.shape
+        dt = self.wq.dtype
+        xn = rmsnorm(h, self.attn_norm, self.rms_eps).to(dt)
+        q = rmsnorm(F.linear(xn, self.wq).float().view(B, S, self.n_head, self.head_dim), self.q_norm, self.rms_eps)
+        k_raw = F.linear(xn, self.wk).float().view(B, S, self.n_kv, self.head_dim)
+        v_raw = F.linear(xn, self.wv).float().view(B, S, self.n_kv, self.head_dim) if self.wv is not None else k_raw
+        k = rmsnorm(k_raw, self.k_norm, self.rms_eps)
+        v = v_raw * torch.rsqrt(v_raw.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)
+
+        q = self._apply_rope(q)
+        k = self._apply_rope(k)
+        rep = self.n_head // self.n_kv
+        attn_out = F.scaled_dot_product_attention(
+            q.permute(0, 2, 1, 3),
+            k.permute(0, 2, 1, 3).repeat_interleave(rep, dim=1),
+            v.permute(0, 2, 1, 3).repeat_interleave(rep, dim=1),
+            is_causal=True,
+            scale=1.0,
+        ).permute(0, 2, 1, 3)
+        sub = F.linear(attn_out.reshape(B, S, self.n_head * self.head_dim).to(self.wo.dtype), self.wo).float()
+        attn_res = h + rmsnorm(sub, self.post_attn_norm, self.rms_eps)
+
+        # Dense GeGLU branch
+        xd = rmsnorm(attn_res, self.ffn_norm, self.rms_eps).to(dt)
+        g_d = F.gelu(F.linear(xd, self.ffn_gate).float(), approximate="tanh")
+        u_d = F.linear(xd, self.ffn_up).float()
+        ffn_mlp = rmsnorm(F.linear((g_d * u_d).to(dt), self.ffn_down).float(), self.ffn_post_norm_1, self.rms_eps)
+
+        # Router (unweighted RMSNorm * gate_inp_scale / sqrt(H))
+        xr = (attn_res * torch.rsqrt(attn_res.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)).reshape(-1, H)
+        xr = xr * (self.gate_inp_scale / math.sqrt(float(H)))
+        rlogits = F.linear(xr, self.router_w)
+        probs = F.softmax(rlogits, dim=-1)
+        top_w, top_ids = probs.topk(self.n_expert_used, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        if self.down_exps_scale is not None:
+            top_w = top_w * self.down_exps_scale[top_ids]
+
+        # Sparse routed GeGLU experts
+        xe = rmsnorm(attn_res, self.pre_ffw_norm_2, self.rms_eps).reshape(-1, H).to(dt)
+        flat_tok = torch.arange(xe.shape[0], device=h.device).unsqueeze(1).expand_as(top_ids).reshape(-1)
+        flat_exp = top_ids.reshape(-1)
+        flat_w = top_w.reshape(-1)
+        order = torch.argsort(flat_exp)
+        s_tok, s_exp, s_w = flat_tok[order], flat_exp[order], flat_w[order]
+        uniq_e, counts = torch.unique_consecutive(s_exp, return_counts=True)
+        offsets = torch.cat([torch.zeros(1, device=h.device, dtype=counts.dtype), counts.cumsum(0)])
+        routed_acc = torch.zeros((xe.shape[0], H), device=h.device, dtype=torch.float32)
+        ff = self.ff_exp
+        for idx, e_id in enumerate(uniq_e.tolist()):
+            st, en = offsets[idx].item(), offsets[idx + 1].item()
+            t_idx_e = s_tok[st:en]
+            x_e = xe[t_idx_e]
+            if self.gu_exps is not None:
+                gu = F.linear(x_e, self.gu_exps[e_id]).float()
+                g_e, u_e = gu[:, :ff], gu[:, ff:]
+            else:
+                g_e = F.linear(x_e, self.gate_exps[e_id]).float()
+                u_e = F.linear(x_e, self.up_exps[e_id]).float()
+            act = F.gelu(g_e, approximate="tanh") * u_e
+            d_e = F.linear(act.to(dt), self.dn_exps[e_id]).float()
+            routed_acc.index_add_(0, t_idx_e, d_e * s_w[st:en].unsqueeze(-1))
+
+        ffn_moe = rmsnorm(routed_acc.view(B, S, H), self.ffn_post_norm_2, self.rms_eps)
+        h_out = attn_res + rmsnorm(ffn_mlp + ffn_moe, self.ffn_post_norm, self.rms_eps)
+        if self.layer_output_scale is not None:
+            h_out = h_out * self.layer_output_scale
+        return h_out
+
+
+class FrozenMaxwellMoeTail(nn.Module):
+    """Exact PyTorch replica of Maxwell-V1-Flash mHC-4 GQA + 256-Expert MoE layer(s) + mHC head collapse + lm_head."""
+
+    def __init__(self, kv: dict, tensors: dict, tail_layers: list[int], device: torch.device, dtype=torch.float16):
+        super().__init__()
+        apfx = "maxwell-moe."
+        self.H = int(kv.get(apfx + "embedding_length", 2048))
+        self.hc = int(kv.get(apfx + "hyper_connection.count", 4))
+        self.sinkhorn_iters = int(kv.get(apfx + "hyper_connection.sinkhorn_iterations", 20))
+        self.hc_eps = float(kv.get(apfx + "hyper_connection.epsilon", 1e-6))
+        self.rms_eps = float(kv.get(apfx + "attention.layer_norm_rms_epsilon", 1e-6))
+        self.n_head = int(kv.get(apfx + "attention.head_count", 32))
+        self.n_kv = int(kv.get(apfx + "attention.head_count_kv", 4))
+        self.head_dim = int(kv.get(apfx + "attention.key_length", 128))
+        self.rope_base = float(kv.get(apfx + "rope.freq_base", 20000000.0))
+        self.n_expert = int(kv.get(apfx + "expert_count", 256))
+        self.n_expert_used = int(kv.get(apfx + "expert_used_count", 12))
+        self.exp_norm = bool(kv.get(apfx + "expert_weights_norm", True))
+        self.exp_scale = float(kv.get(apfx + "expert_weights_scale", 1.0))
+        self.tail_layers = list(tail_layers)
+
+        def reg(name, t, dt=dtype):
+            self.register_buffer(name, t.to(device=device, dtype=dt))
+
+        for il in self.tail_layers:
+            pfx = f"blk.{il}."
+            tag = f"L{il}_"
+            reg(tag + "attn_norm", tensors[pfx + "attn_norm.weight"], torch.float32)
+            reg(tag + "ffn_norm", tensors[pfx + "ffn_norm.weight"], torch.float32)
+            reg(tag + "hc_attn_fn", tensors[pfx + "hc_attn_fn.weight"], torch.float32)
+            reg(tag + "hc_attn_base", tensors[pfx + "hc_attn_base.weight"], torch.float32)
+            reg(tag + "hc_attn_scale", tensors[pfx + "hc_attn_scale.weight"], torch.float32)
+            reg(tag + "hc_ffn_fn", tensors[pfx + "hc_ffn_fn.weight"], torch.float32)
+            reg(tag + "hc_ffn_base", tensors[pfx + "hc_ffn_base.weight"], torch.float32)
+            reg(tag + "hc_ffn_scale", tensors[pfx + "hc_ffn_scale.weight"], torch.float32)
+            reg(tag + "wq", tensors[pfx + "attn_q.weight"])
+            reg(tag + "wk", tensors[pfx + "attn_k.weight"])
+            reg(tag + "wv", tensors[pfx + "attn_v.weight"])
+            reg(tag + "wo", tensors[pfx + "attn_output.weight"])
+            reg(tag + "q_norm", tensors[pfx + "attn_q_norm.weight"], torch.float32)
+            reg(tag + "k_norm", tensors[pfx + "attn_k_norm.weight"], torch.float32)
+            reg(tag + "router_w", tensors[pfx + "ffn_gate_inp.weight"], torch.float32)
+            reg(tag + "exp_bias", tensors[pfx + "exp_probs_b.bias"], torch.float32)
+            reg(tag + "gate_exps", tensors[pfx + "ffn_gate_exps.weight"])
+            reg(tag + "up_exps", tensors[pfx + "ffn_up_exps.weight"])
+            reg(tag + "down_exps", tensors[pfx + "ffn_down_exps.weight"])
+            reg(tag + "gate_sh", tensors[pfx + "ffn_gate_shexp.weight"])
+            reg(tag + "up_sh", tensors[pfx + "ffn_up_shexp.weight"])
+            reg(tag + "down_sh", tensors[pfx + "ffn_down_shexp.weight"])
+
+        reg("hc_head_fn", tensors["output_hc_fn.weight"], torch.float32)
+        reg("hc_head_base", tensors["output_hc_base.weight"], torch.float32)
+        reg("hc_head_scale", tensors["output_hc_scale.weight"], torch.float32)
+        reg("out_norm", tensors["output_norm.weight"], torch.float32)
+        lm_t = tensors["output.weight"] if "output.weight" in tensors else tensors["token_embd.weight"]
+        reg("lm_head", lm_t)
+
+    def _mhc_pre(self, inpL: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor,
+                 hc_base: torch.Tensor, norm_w: torch.Tensor):
+        B, S, C, D = inpL.shape
+        x_flat = inpL.reshape(B, S, C * D)
+        inv_rms = torch.rsqrt(x_flat.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)
+        m = F.linear(x_flat * inv_rms, hc_fn)  # [B, S, 24]
+        pre = torch.sigmoid(m[..., :4] * hc_scale[0] + hc_base[:4]) + self.hc_eps
+        post = 2.0 * torch.sigmoid(m[..., 4:8] * hc_scale[1] + hc_base[4:8])
+        c = (m[..., 8:24] * hc_scale[2] + hc_base[8:24]).view(B, S, 4, 4)  # [B, S, src, dst]
+        c = torch.softmax(c, dim=-1) + self.hc_eps
+        c = c / (c.sum(dim=-2, keepdim=True) + self.hc_eps)
+        for _ in range(1, self.sinkhorn_iters):
+            c = c / (c.sum(dim=-1, keepdim=True) + self.hc_eps)
+            c = c / (c.sum(dim=-2, keepdim=True) + self.hc_eps)
+        x_in = (pre.unsqueeze(-1) * inpL).sum(dim=2)
+        x_norm = rmsnorm(x_in, norm_w, self.rms_eps)
+        return x_norm, post, c
+
+    def _mhc_post(self, sub: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
+        return post.unsqueeze(-1) * sub.unsqueeze(2) + torch.einsum("bsij,bsid->bsjd", comb, residual)
+
+    def _apply_neox_rope(self, x: torch.Tensor) -> torch.Tensor:
+        S = x.shape[1]
+        half = self.head_dim // 2
+        pos = torch.arange(S, device=x.device, dtype=torch.float32)
+        d_idx = torch.arange(half, device=x.device, dtype=torch.float32)
+        freqs = self.rope_base ** (-2.0 * d_idx / float(self.head_dim))
+        ang = pos[:, None] * freqs[None, :]
+        c = torch.cos(ang)[None, :, None, :]
+        s = torch.sin(ang)[None, :, None, :]
+        x0 = x[..., :half]
+        x1 = x[..., half:]
+        return torch.cat([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1)
+
+    def _run_layer(self, inpL: torch.Tensor, il: int) -> torch.Tensor:
+        B, S, C, D = inpL.shape
+        tag = f"L{il}_"
+        wq = getattr(self, tag + "wq")
+        dt = wq.dtype
+
+        # 1. mHC + GQA Full Causal Attention
+        xn, post1, comb1 = self._mhc_pre(
+            inpL,
+            getattr(self, tag + "hc_attn_fn"),
+            getattr(self, tag + "hc_attn_scale"),
+            getattr(self, tag + "hc_attn_base"),
+            getattr(self, tag + "attn_norm"),
+        )
+        xn_dt = xn.to(dt)
+        q = F.linear(xn_dt, wq).float().view(B, S, self.n_head, self.head_dim)
+        k = F.linear(xn_dt, getattr(self, tag + "wk")).float().view(B, S, self.n_kv, self.head_dim)
+        v = F.linear(xn_dt, getattr(self, tag + "wv")).float().view(B, S, self.n_kv, self.head_dim)
+        q = self._apply_neox_rope(rmsnorm(q, getattr(self, tag + "q_norm"), self.rms_eps))
+        k = self._apply_neox_rope(rmsnorm(k, getattr(self, tag + "k_norm"), self.rms_eps))
+        rep = self.n_head // self.n_kv
+        attn_out = F.scaled_dot_product_attention(
+            q.permute(0, 2, 1, 3),
+            k.permute(0, 2, 1, 3).repeat_interleave(rep, dim=1),
+            v.permute(0, 2, 1, 3).repeat_interleave(rep, dim=1),
+            is_causal=True,
+        ).permute(0, 2, 1, 3).reshape(B, S, self.n_head * self.head_dim)
+        sub1 = F.linear(attn_out.to(dt), getattr(self, tag + "wo")).float()
+        inpL_alt = self._mhc_post(sub1, inpL, post1, comb1)
+
+        # 2. mHC + 256-Expert Sigmoid MoE + Shared Expert
+        xn2, post2, comb2 = self._mhc_pre(
+            inpL_alt,
+            getattr(self, tag + "hc_ffn_fn"),
+            getattr(self, tag + "hc_ffn_scale"),
+            getattr(self, tag + "hc_ffn_base"),
+            getattr(self, tag + "ffn_norm"),
+        )
+        xn2_flat = xn2.reshape(-1, D)
+        xn2_dt = xn2_flat.to(dt)
+        rlogits = F.linear(xn2_flat, getattr(self, tag + "router_w"))
+        p = torch.sigmoid(rlogits)
+        s = p + getattr(self, tag + "exp_bias").unsqueeze(0)
+        _, top_ids = s.topk(self.n_expert_used, dim=-1)
+        top_w = torch.gather(p, 1, top_ids)
+        if self.exp_norm:
+            top_w = top_w / top_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        top_w = top_w * self.exp_scale
+
+        sh_hid = F.silu(F.linear(xn2_dt, getattr(self, tag + "gate_sh"))) * F.linear(xn2_dt, getattr(self, tag + "up_sh"))
+        out_flat = F.linear(sh_hid, getattr(self, tag + "down_sh")).float()
+
+        flat_tok = torch.arange(xn2_flat.shape[0], device=inpL.device).unsqueeze(1).expand_as(top_ids).reshape(-1)
+        flat_exp = top_ids.reshape(-1)
+        flat_w = top_w.reshape(-1)
+        order = torch.argsort(flat_exp)
+        s_tok, s_exp, s_w = flat_tok[order], flat_exp[order], flat_w[order]
+        uniq_e, counts = torch.unique_consecutive(s_exp, return_counts=True)
+        offsets = torch.cat([torch.zeros(1, device=inpL.device, dtype=counts.dtype), counts.cumsum(0)])
+        gate_exps = getattr(self, tag + "gate_exps")
+        up_exps = getattr(self, tag + "up_exps")
+        down_exps = getattr(self, tag + "down_exps")
+        routed_acc = torch.zeros_like(out_flat)
+        for idx, e_id in enumerate(uniq_e.tolist()):
+            st, en = offsets[idx].item(), offsets[idx + 1].item()
+            t_idx = s_tok[st:en]
+            x_e = xn2_dt[t_idx]
+            d_e = F.linear(F.silu(F.linear(x_e, gate_exps[e_id])) * F.linear(x_e, up_exps[e_id]), down_exps[e_id]).float()
+            routed_acc.index_add_(0, t_idx, d_e * s_w[st:en].unsqueeze(-1))
+
+        sub2 = (out_flat + routed_acc).view(B, S, D)
+        return self._mhc_post(sub2, inpL_alt, post2, comb2)
+
+    def collapse_and_logits(self, inpL: torch.Tensor) -> torch.Tensor:
+        B, S, C, D = inpL.shape
+        x_flat = inpL.reshape(B, S, C * D)
+        inv_rms = torch.rsqrt(x_flat.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)
+        m_h = F.linear(x_flat * inv_rms, self.hc_head_fn)  # [B, S, 4]
+        pre_h = torch.sigmoid(m_h * self.hc_head_scale[0] + self.hc_head_base) + self.hc_eps
+        h_coll = (pre_h.unsqueeze(-1) * inpL).sum(dim=2)
+        x_out = rmsnorm(h_coll, self.out_norm, self.rms_eps).to(self.lm_head.dtype)
+        return F.linear(x_out, self.lm_head).float()
+
+    def forward(self, inpL: torch.Tensor):
+        h = inpL
+        for il in self.tail_layers:
+            if h.requires_grad and len(self.tail_layers) > 1:
+                h = torch.utils.checkpoint.checkpoint(self._run_layer, h, il, use_reentrant=False)
+            else:
+                h = self._run_layer(h, il)
+        return h, self.collapse_and_logits(h)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rkce", required=True, help="Contiguous doc_ctx-windowed RKCE at mid-layer L_k (e.g. L22)")
@@ -729,6 +1098,8 @@ def main():
     ap.add_argument("--scale", type=float, default=0.08)
     ap.add_argument("--delta-clip", type=float, default=0.10)
     ap.add_argument("--gate-bias", type=float, default=-1.5)
+    ap.add_argument("--nonlinear-silu", action="store_true")
+    ap.add_argument("--channel-gate", action="store_true")
     ap.add_argument("--surprisal-alpha", type=float, default=3.0)
     ap.add_argument("--surprisal-thresh", type=float, default=1.5)
     ap.add_argument("--kl-beta", type=float, default=1.5)
@@ -759,25 +1130,75 @@ def main():
     if args.host_arch == "sensenova_loop":
         assert tgt_l == 54, f"sensenova_loop expects target_layer=54 (before visit 55 / blk.31), got {tgt_l}"
         tail_layers = [31, 55]
+    elif args.host_arch == "gemma4":
+        tail_layers = [tgt_l + 1]
+    elif args.host_arch == "maxwell-moe":
+        assert 20 <= tgt_l <= 43, f"maxwell-moe expects target_layer in [20..43] (before blk.44), got {tgt_l}"
+        tail_layers = list(range(tgt_l + 1, 45))
+    elif args.host_arch == "bailingmoe3":
+        assert 0 <= tgt_l < args.host_n_layers - 1, f"bailingmoe3 expects target_layer in [0..{args.host_n_layers - 2}], got {tgt_l}"
+        tail_layers = list(range(tgt_l + 1, args.host_n_layers))
     else:
         assert 18 <= tgt_l <= 22, f"Currently expects target_layer in [18..22], got {tgt_l}"
         tail_layers = list(range(tgt_l + 1, 24))
     print(f"[MidLayer] Loaded {args.rkce}: {n_win} windows x {args.win_len} toks "
           f"(tr={n_tr}, val={n_val} interleaved), L{tgt_l} -> frozen blk.{tail_layers[0]}..{tail_layers[-1]}, "
-          f"d_eng={meta['d_eng']}, d_host={meta['d_host']}", flush=True)
+          f"d_eng={meta['d_eng']}, d_host={meta['d_host']}, hc={meta['hc']}", flush=True)
 
     print(f"[MidLayer] Loading frozen blk.{tail_layers[0]}..{tail_layers[-1]} + output_norm + output.weight from {args.gguf}...", flush=True)
     kv, tensors = load_gguf_subset(
         args.gguf,
         prefixes=tuple(f"blk.{il}." for il in tail_layers),
-        exact=("output_norm.weight", "output.weight", "token_embd.weight", "output_res_query.weight"),
+        exact=(
+            "output_norm.weight", "output.weight", "token_embd.weight", "output_res_query.weight",
+            "rope_freqs.weight", "output_hc_fn.weight", "output_hc_base.weight", "output_hc_scale.weight",
+        ),
     )
     gguf_arch = str(kv.get("general.architecture", args.host_arch))
     is_inkling2 = gguf_arch in ("inkling2_loop", "inkling2")
     is_sensenova = gguf_arch == "sensenova_loop"
+    is_gemma4 = gguf_arch == "gemma4"
+    is_maxwell = gguf_arch == "maxwell-moe"
 
     blocks_w = None
-    if is_sensenova:
+    if is_gemma4:
+        blk_pfx = f"blk.{tail_layers[-1]}."
+        layer_g4 = FrozenGemma4MoeLayer(kv, tensors, blk_pfx, device=device, dtype=torch.float16).eval()
+        for p in layer_g4.parameters():
+            p.requires_grad_(False)
+        out_norm = tensors["output_norm.weight"].to(device=device, dtype=torch.float32)
+        lm_head_w = (tensors["output.weight"] if "output.weight" in tensors else tensors["token_embd.weight"]).to(
+            device=device, dtype=torch.float16
+        )
+        rms_eps = layer_g4.rms_eps
+        logit_softcap = layer_g4.logit_softcap
+
+        def forward_tail(h_in: torch.Tensor, blk_in: torch.Tensor = None):
+            h_in_s = h_in[:, :, 0, :] if h_in.dim() == 4 else h_in
+            h_out = layer_g4(h_in_s)
+            xn = rmsnorm(h_out, out_norm, rms_eps).to(lm_head_w.dtype)
+            logits = F.linear(xn, lm_head_w).float()
+            if logit_softcap > 0.0:
+                logits = logit_softcap * torch.tanh(logits / logit_softcap)
+            return h_out, logits
+
+        def ref_logits_from_h23(h_ref: torch.Tensor):
+            h_ref_s = h_ref[:, :, 0, :] if h_ref.dim() == 4 else h_ref
+            lg = F.linear(rmsnorm(h_ref_s, out_norm, rms_eps).to(lm_head_w.dtype), lm_head_w).float()
+            if logit_softcap > 0.0:
+                lg = logit_softcap * torch.tanh(lg / logit_softcap)
+            return lg
+    elif is_maxwell:
+        tail_mx = FrozenMaxwellMoeTail(kv, tensors, tail_layers, device=device, dtype=torch.float16).eval()
+        for p in tail_mx.parameters():
+            p.requires_grad_(False)
+
+        def forward_tail(h_in: torch.Tensor, blk_in: torch.Tensor = None):
+            return tail_mx(h_in)
+
+        def ref_logits_from_h23(h_ref: torch.Tensor):
+            return tail_mx.collapse_and_logits(h_ref)
+    elif is_sensenova:
         blk_pfx = "blk.55." if "blk.55.attn_norm.weight" in tensors else "blk.31."
         layer_sn = FrozenSenseNovaGqaLayer(kv, tensors, blk_pfx, device=device, dtype=torch.float16).eval()
         for p in layer_sn.parameters():
@@ -789,13 +1210,13 @@ def main():
         rms_eps = layer_sn.rms_eps
 
         def forward_tail(h_in: torch.Tensor, blk_in: torch.Tensor = None):
-            h_out = layer_sn(h_in)
+            h_out = layer_sn(h_in[:, :, 0, :])
             xn = rmsnorm(h_out, out_norm, rms_eps).to(lm_head_w.dtype)
             logits = F.linear(xn, lm_head_w).float()
-            return h_out, logits
+            return h_out.unsqueeze(2), logits
 
         def ref_logits_from_h23(h_ref: torch.Tensor):
-            return F.linear(rmsnorm(h_ref, out_norm, rms_eps).to(lm_head_w.dtype), lm_head_w).float()
+            return F.linear(rmsnorm(h_ref[:, :, 0, :], out_norm, rms_eps).to(lm_head_w.dtype), lm_head_w).float()
     elif is_inkling2:
         assert args.blocks_path, "--blocks-path is required for inkling2_loop / inkling2"
         n_blocks_exp = 4
@@ -819,17 +1240,21 @@ def main():
 
         def forward_tail(h_in: torch.Tensor, blk_in: torch.Tensor = None):
             assert blk_in is not None
-            return tail_ink2(h_in, blk_in)
+            h_m, lg = tail_ink2(h_in[:, :, 0, :], blk_in)
+            return h_m.unsqueeze(2), lg
 
         def ref_logits_from_h23(h23_ref: torch.Tensor):
-            xn = rmsnorm(h23_ref, out_norm, rms_eps).to(lm_head_w.dtype)
+            xn = rmsnorm(h23_ref[:, :, 0, :], out_norm, rms_eps).to(lm_head_w.dtype)
             lg = F.linear(xn, lm_head_w).float()
             if logit_softcap > 0.0:
                 lg = logit_softcap * torch.tanh(lg / logit_softcap)
             return lg
     else:
-        layer23 = FrozenBailing3MlaMoeLayer(kv, tensors, 23, device=device, dtype=torch.float16).eval()
-        for p in layer23.parameters():
+        b3_layers = nn.ModuleList([
+            FrozenBailing3MlaMoeLayer(kv, tensors, il, device=device, dtype=torch.float16).eval()
+            for il in tail_layers
+        ])
+        for p in b3_layers.parameters():
             p.requires_grad_(False)
         out_norm = tensors["output_norm.weight"].to(device=device, dtype=torch.float32)
         lm_head_w = (tensors["output.weight"] if "output.weight" in tensors else tensors["token_embd.weight"]).to(
@@ -838,29 +1263,35 @@ def main():
         rms_eps = float(kv.get("bailingmoe3.attention.layer_norm_rms_epsilon", 1e-6))
 
         def forward_tail(h_in: torch.Tensor, blk_in: torch.Tensor = None):
-            h23 = layer23(h_in)
-            xn = rmsnorm(h23, out_norm, rms_eps).to(lm_head_w.dtype)
+            h = h_in[:, :, 0, :]
+            for layer in b3_layers:
+                h = layer(h)
+            xn = rmsnorm(h, out_norm, rms_eps).to(lm_head_w.dtype)
             logits = F.linear(xn, lm_head_w).float()
-            return h23, logits
+            return h.unsqueeze(2), logits
 
         def ref_logits_from_h23(h23_ref: torch.Tensor):
-            return F.linear(rmsnorm(h23_ref, out_norm, rms_eps).to(lm_head_w.dtype), lm_head_w).float()
+            return F.linear(rmsnorm(h23_ref[:, :, 0, :], out_norm, rms_eps).to(lm_head_w.dtype), lm_head_w).float()
 
     # MANDATORY PARITY GATE before Epoch 1!
     if args.parity_rkce:
         hp_w, _, yp_w, _ = load_rkce_windows(args.parity_rkce, args.src_layer, args.win_len)
         with torch.no_grad():
-            h22_0 = torch.from_numpy(h_w[:1, :, 0, :]).to(device=device, dtype=torch.float32)
+            h22_0 = torch.from_numpy(h_w[:1]).to(device=device, dtype=torch.float32)
             blk_0 = (
                 torch.from_numpy(np.array(blocks_w[:1], copy=True)).to(device=device, dtype=torch.float32)
                 if blocks_w is not None
                 else None
             )
-            h23_ref = torch.from_numpy(hp_w[:1, :, 0, :]).to(device=device, dtype=torch.float32)
+            h23_ref = torch.from_numpy(hp_w[:1]).to(device=device, dtype=torch.float32)
             y_ref = torch.from_numpy(yp_w[:1]).to(device=device)
             h23_py, logits_py = forward_tail(h22_0, blk_0)
             logits_ref = ref_logits_from_h23(h23_ref)
-            cos = F.cosine_similarity(h23_py.reshape(-1, meta["d_host"]), h23_ref.reshape(-1, meta["d_host"]), dim=-1).mean().item()
+            cos = F.cosine_similarity(
+                h23_py.reshape(-1, meta["hc"] * meta["d_host"]),
+                h23_ref.reshape(-1, meta["hc"] * meta["d_host"]),
+                dim=-1,
+            ).mean().item()
             max_h_diff = (h23_py - h23_ref).abs().max().item()
             valid_m = y_ref >= 0
             nll_py = F.cross_entropy(logits_py[valid_m], y_ref[valid_m]).item()
@@ -929,6 +1360,8 @@ def main():
         init_scale=args.scale,
         dropout=args.dropout,
         gate_bias=args.gate_bias,
+        nonlinear_silu=args.nonlinear_silu,
+        channel_gate=args.channel_gate,
     ).to(device)
 
     @torch.no_grad()
@@ -952,12 +1385,12 @@ def main():
                 perm = torch.randperm(eb.shape[0] * eb.shape[1], generator=gen)
                 eb = eb.reshape(-1, meta["d_eng"])[perm].reshape_as(eb)
             valid = yb >= 0
-            _, base_logits = forward_tail(hb[:, :, 0, :], blkb)
+            _, base_logits = forward_tail(hb, blkb)
             eb_in = eb.reshape(-1, meta["d_eng"])
             eb_v = F.linear(eb_in, W_V_fold) if W_V_fold is not None else eb_in
             eb_k = F.linear(eb_in, W_K_fold) if W_K_fold is not None else eb_v
             h_inj, rel_n, gm = bridge(hb.reshape(-1, meta["hc"], meta["d_host"]), eb_v, eb_k, return_stats=True)
-            h_inj = h_inj.reshape(hb.shape[0], hb.shape[1], meta["d_host"])
+            h_inj = h_inj.reshape(hb.shape[0], hb.shape[1], meta["hc"], meta["d_host"])
             _, logits = forward_tail(h_inj, blkb)
             tot_base_nll += F.cross_entropy(base_logits[valid], yb[valid], reduction="sum").item()
             tot_nll += F.cross_entropy(logits[valid], yb[valid], reduction="sum").item()
@@ -1007,7 +1440,7 @@ def main():
             valid = yb >= 0
 
             with torch.no_grad():
-                _, base_logits = forward_tail(hb[:, :, 0, :], blkb)
+                _, base_logits = forward_tail(hb, blkb)
                 base_lp = F.log_softmax(base_logits[valid], dim=-1)
                 base_p = base_lp.exp()
                 base_nll_tok = -base_lp.gather(1, yb[valid].unsqueeze(1)).squeeze(1)
@@ -1031,7 +1464,7 @@ def main():
                 eb_k,
                 return_stats=True,
             )
-            h_inj = h_inj.reshape(B_cur, S_cur, meta["d_host"])
+            h_inj = h_inj.reshape(B_cur, S_cur, meta["hc"], meta["d_host"])
             _, logits = forward_tail(h_inj, blkb)
             lp = F.log_softmax(logits[valid], dim=-1)
             ce_tok = -lp.gather(1, yb[valid].unsqueeze(1)).squeeze(1)
@@ -1043,7 +1476,9 @@ def main():
             skl_val = 0.0
             if args.shuf_kl_beta > 0.0:
                 perm_s = torch.randperm(eb_v.shape[0], device=device)
-                h_shuf = bridge(hb.reshape(-1, meta["hc"], meta["d_host"]), eb_v[perm_s], eb_k[perm_s]).reshape(B_cur, S_cur, meta["d_host"])
+                h_shuf = bridge(hb.reshape(-1, meta["hc"], meta["d_host"]), eb_v[perm_s], eb_k[perm_s]).reshape(
+                    B_cur, S_cur, meta["hc"], meta["d_host"]
+                )
                 _, logits_s = forward_tail(h_shuf, blkb)
                 lp_s = F.log_softmax(logits_s[valid], dim=-1)
                 skl = (base_p * (base_lp - lp_s)).sum(dim=-1).mean()

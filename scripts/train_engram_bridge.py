@@ -220,12 +220,33 @@ def load_provider_engram_kv(
     max_cols: int = 0,
 ):
     """
-    Load provider's native pre-trained Engram projection (e.g. DeepSeek-V4.1-Flash `blk.1.engram_kv.weight`).
-    Layout in DeepSeek-V4.1-Flash: [ (hc + 1) * d_prov, d_eng ], where:
-      - rows [0 : hc * d_prov] = K_0..K_{hc-1} (averaged across streams -> W_K_prov [d_prov, d_eng])
-      - rows [hc * d_prov : (hc + 1) * d_prov] = V (W_V_prov [d_prov, d_eng])
-    Optional `max_cols` slices leading columns [:, :max_cols] (e.g. 4096 for 2+3-gram sub-tables like flapling-8B).
+    Load provider's native pre-trained Engram projection:
+      1. DeepSeek-V4.1-Flash fused layout (`blk.1.engram_kv.weight`): [ (hc + 1) * d_prov, d_eng ], where
+         rows [0 : hc * d_prov] = K_0..K_{hc-1} (averaged -> W_K) and rows [hc * d_prov :] = V (W_V).
+      2. Qwen3.8-Flash-Next (`qwen4exp`) split layout (`blk.1.ple_value.weight` + `blk.1.ple_key.weight`):
+         pass `tensor_name="blk.1.ple_value.weight,blk.1.ple_key.weight"` (or `"qwen4exp"`).
+         `ple_value` is [d_prov, d_eng] and `ple_key` is [hc * d_prov, d_eng] (averaged across hc streams).
+    Optional `max_cols` slices leading columns [:, :max_cols].
     """
+    if tensor_name == "qwen4exp":
+        tensor_name = "blk.1.ple_value.weight,blk.1.ple_key.weight"
+    if "," in tensor_name:
+        v_name, k_name = [x.strip() for x in tensor_name.split(",", 1)]
+        tmap = load_gguf_tensors(gguf_path, [v_name, k_name])
+        W_V = tmap[v_name]
+        K_raw = tmap[k_name]
+        if max_cols > 0 and max_cols < W_V.shape[1]:
+            W_V = W_V[:, :max_cols]
+            K_raw = K_raw[:, :max_cols]
+        d_prov, d_eng = W_V.shape
+        if K_raw.shape[0] == hc_provider * d_prov:
+            W_K = K_raw.reshape(hc_provider, d_prov, d_eng).mean(dim=0)
+        elif K_raw.shape[0] == d_prov:
+            W_K = K_raw
+        else:
+            raise ValueError(f"Unexpected split key shape {tuple(K_raw.shape)} for W_V {tuple(W_V.shape)} hc={hc_provider}")
+        return W_V.contiguous().to(device=device, dtype=torch.float32), W_K.contiguous().to(device=device, dtype=torch.float32), tensor_name
+
     if not tensor_name:
         blk = 1 if src_layer == 0 else 14
         tensor_name = f"blk.{blk}.engram_kv.weight"
@@ -368,6 +389,8 @@ class RookeryGatedBridge(nn.Module):
         init_scale: float = 0.05,
         dropout: float = 0.0,
         gate_bias: float = 0.0,
+        nonlinear_silu: bool = False,
+        channel_gate: bool = False,
     ):
         super().__init__()
         self.d_eng = d_in
@@ -376,6 +399,8 @@ class RookeryGatedBridge(nn.Module):
         self.rank = rank
         self.fixed_scale = init_scale
         self.gate_bias = float(gate_bias)
+        self.nonlinear_silu = bool(nonlinear_silu)
+        self.channel_gate = bool(channel_gate)
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
         self.A_v = nn.Parameter(torch.randn(rank, d_in) * (1.0 / math.sqrt(d_in)))
@@ -394,17 +419,26 @@ class RookeryGatedBridge(nn.Module):
     ):
         if e_k is None:
             e_k = e_v
-        v = F.linear(self.drop(F.linear(self.drop(e_v), self.A_v)), self.B_v)
-        k = F.linear(self.drop(F.linear(self.drop(e_k), self.A_k)), self.B_k)
+        zv = F.linear(self.drop(e_v), self.A_v)
+        zk = F.linear(self.drop(e_k), self.A_k)
+        if self.nonlinear_silu:
+            zv = F.silu(zv)
+            zk = F.silu(zk)
+        v = F.linear(self.drop(zv), self.B_v)
+        k = F.linear(self.drop(zk), self.B_k)
 
         k_norm = k * torch.rsqrt(k.pow(2).mean(dim=-1, keepdim=True) + rms_eps)
         h_norm = h_hc * torch.rsqrt(h_hc.pow(2).mean(dim=-1, keepdim=True) + rms_eps)
-        dot = (h_norm * k_norm.unsqueeze(1) * self.gate_w.unsqueeze(0)).sum(dim=-1)
-        scaled = dot / math.sqrt(float(self.d_host))
-        mag = torch.sqrt(torch.clamp(scaled.abs(), min=1e-6))
-        sgn = torch.where(scaled >= 0.0, torch.ones_like(scaled), -torch.ones_like(scaled))
-        g = torch.sigmoid(sgn * mag + self.gate_bias) * self.fixed_scale
-        delta = g.unsqueeze(-1) * v.unsqueeze(1)
+        if self.channel_gate:
+            g = torch.sigmoid(h_norm * k_norm.unsqueeze(1) * self.gate_w.unsqueeze(0) + self.gate_bias) * self.fixed_scale
+            delta = g * v.unsqueeze(1)
+        else:
+            dot = (h_norm * k_norm.unsqueeze(1) * self.gate_w.unsqueeze(0)).sum(dim=-1)
+            scaled = dot / math.sqrt(float(self.d_host))
+            mag = torch.sqrt(torch.clamp(scaled.abs(), min=1e-6))
+            sgn = torch.where(scaled >= 0.0, torch.ones_like(scaled), -torch.ones_like(scaled))
+            g = torch.sigmoid(sgn * mag + self.gate_bias) * self.fixed_scale
+            delta = g.unsqueeze(-1) * v.unsqueeze(1)
         out = h_hc + delta
         if return_stats:
             h_rms = torch.sqrt(h_hc.pow(2).mean(dim=-1) + rms_eps)
@@ -431,7 +465,13 @@ def write_rkad_v3(
 
     m_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
     has_mu = mu_e is not None
-    hook_flags = (1 if has_mu else 0) | 2 | (4 if delta_clip > 0.0 else 0)
+    hook_flags = (
+        (1 if has_mu else 0)
+        | 2
+        | (4 if delta_clip > 0.0 else 0)
+        | (8 if getattr(bridge, "nonlinear_silu", False) else 0)
+        | (16 if getattr(bridge, "channel_gate", False) else 0)
+    )
     with open(out_path, "wb") as f:
         f.write(b"RKAD")
         f.write(struct.pack("<6I", 3, 1, d_eng_out, bridge.d_host, bridge.rank, 0))

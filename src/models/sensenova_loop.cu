@@ -1,4 +1,5 @@
 #include "models/sensenova_loop.h"
+#include "models/sensenova_loop_runner.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -27,39 +28,14 @@ T * dev_alloc(int dev, size_t n) {
     return p;
 }
 
-std::vector<float> compute_yarn_inv_freq(int rope_dim, float base, float factor, int orig_ctx, float & out_mscale) {
-    const int half = rope_dim / 2;
-    std::vector<float> inv_freq(half);
-    if (factor <= 1.0f) {
-        out_mscale = 1.0f;
-        for (int i = 0; i < half; ++i) {
-            inv_freq[i] = static_cast<float>(std::pow(static_cast<double>(base), -2.0 * i / rope_dim));
-        }
-        return inv_freq;
-    }
-
-    constexpr double kPi       = 3.14159265358979323846;
-    constexpr double beta_fast = 32.0;
-    constexpr double beta_slow = 1.0;
-
-    auto find_corr_dim = [&](double num_rot) -> double {
-        return (rope_dim * std::log(static_cast<double>(orig_ctx) / (num_rot * 2.0 * kPi))) /
-               (2.0 * std::log(static_cast<double>(base)));
-    };
-
-    const double low  = std::max(std::floor(find_corr_dim(beta_fast)), 0.0);
-    const double high = std::min(std::ceil(find_corr_dim(beta_slow)), static_cast<double>(rope_dim - 1));
-    const double span = (std::abs(high - low) < 1e-9) ? 0.001 : (high - low);
-
-    out_mscale = static_cast<float>(0.1 * std::log(static_cast<double>(factor)) + 1.0);
-    for (int i = 0; i < half; ++i) {
-        const double freq_extrap = std::pow(static_cast<double>(base), -2.0 * i / rope_dim);
-        const double freq_interp = freq_extrap / static_cast<double>(factor);
-        double ramp = (static_cast<double>(i) - low) / span;
-        ramp = std::max(0.0, std::min(1.0, ramp));
-        inv_freq[i] = static_cast<float>(freq_interp * ramp + freq_extrap * (1.0 - ramp));
-    }
-    return inv_freq;
+template <typename Fn>
+inline void sn_prof_mark(bool do_prof, cudaStream_t st, double & acc, Fn && fn) {
+    if (!do_prof) { fn(); return; }
+    cudaStreamSynchronize(st);
+    const auto t0 = std::chrono::steady_clock::now();
+    fn();
+    cudaStreamSynchronize(st);
+    acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 } // namespace
@@ -135,83 +111,17 @@ void SenseNovaLoopModel::load(const std::string & gguf_path,
 
     const auto t0 = std::chrono::steady_clock::now();
     auto sg = ShardedGguf::open(gguf_path);
-    const std::string arch = sg.get_str("general.architecture");
-    if (arch != "sensenova_loop") {
-        throw std::runtime_error("Expected sensenova_loop GGUF, got: " + arch);
-    }
-    const std::string pfx = arch + ".";
-
-    const int block_count      = static_cast<int>(sg.get_u64(pfx + "block_count", 57));
-    cfg_.n_nextn               = static_cast<int>(sg.get_u64(pfx + "nextn_predict_layers", 0));
-    cfg_.loop_start            = static_cast<int>(sg.get_u64(pfx + "loop.start", 4));
-    cfg_.loop_end              = static_cast<int>(sg.get_u64(pfx + "loop.end", 28));
-    cfg_.loop_count            = static_cast<int>(sg.get_u64(pfx + "loop.count", 2));
-    cfg_.n_visits              = block_count - cfg_.n_nextn;
-    const int extra_visits     = (cfg_.loop_count - 1) * (cfg_.loop_end - cfg_.loop_start);
-    cfg_.n_phys                = cfg_.n_visits - extra_visits;
-
-    cfg_.mhc_start             = static_cast<int>(sg.get_u64(pfx + "mhc.start", cfg_.loop_start));
-    cfg_.mhc_end               = static_cast<int>(sg.get_u64(pfx + "mhc.end", cfg_.loop_end));
-    cfg_.mhc_streams           = static_cast<int>(sg.get_u64(pfx + "mhc.streams", 2));
-    cfg_.mhc_iterations        = static_cast<int>(sg.get_u64(pfx + "mhc.iterations", 20));
-    cfg_.mhc_fixed_identity    = sg.get_bool(pfx + "mhc.fixed_identity", false);
-    cfg_.mhc_pre_scale         = static_cast<float>(sg.get_f64(pfx + "mhc.pre_scale", 1.0));
-    if (cfg_.mhc_streams != 2) {
-        throw std::runtime_error("SenseNovaLoopModel currently supports mhc.streams == 2");
-    }
-
-    cfg_.n_embd                = static_cast<int>(sg.get_u64(pfx + "embedding_length", 4096));
-    cfg_.n_ff                  = static_cast<int>(sg.get_u64(pfx + "feed_forward_length", 12288));
-    cfg_.n_vocab               = static_cast<int>(sg.get_u64(pfx + "vocab_size", 0));
-    if (cfg_.n_vocab == 0) {
-        auto loc = sg.find_tensor("token_embd.weight");
-        if (loc.info) cfg_.n_vocab = static_cast<int>(loc.info->ne[1]);
-    }
-    cfg_.n_head                = static_cast<int>(sg.get_u64(pfx + "attention.head_count", 16));
-    cfg_.n_head_kv             = static_cast<int>(sg.get_u64(pfx + "attention.head_count_kv", 4));
-    cfg_.head_dim              = static_cast<int>(sg.get_u64(pfx + "attention.key_length", 256));
-    cfg_.rope_dim              = static_cast<int>(sg.get_u64(pfx + "rope.dimension_count", 64));
-    cfg_.rope_freq_base        = static_cast<float>(sg.get_f64(pfx + "rope.freq_base", 10000000.0));
-    const std::string rope_sc  = sg.get_str(pfx + "rope.scaling.type", "none");
-    cfg_.rope_yarn_factor      = (rope_sc == "yarn") ? static_cast<float>(sg.get_f64(pfx + "rope.scaling.factor", 1.0)) : 1.0f;
-    cfg_.rope_orig_ctx         = static_cast<int>(sg.get_u64(pfx + "rope.scaling.original_context_length", 262144));
-    cfg_.rms_eps               = static_cast<float>(sg.get_f64(pfx + "attention.layer_norm_rms_epsilon", 1e-6));
-
-    cfg_.ssm_d_conv            = static_cast<int>(sg.get_u64(pfx + "ssm.conv_kernel", 4));
-    cfg_.ssm_d_state           = static_cast<int>(sg.get_u64(pfx + "ssm.state_size", 128));
-    cfg_.ssm_n_group           = static_cast<int>(sg.get_u64(pfx + "ssm.group_count", 16));
-    cfg_.ssm_dt_rank           = static_cast<int>(sg.get_u64(pfx + "ssm.time_step_rank", 32));
-    cfg_.ssm_d_inner           = static_cast<int>(sg.get_u64(pfx + "ssm.inner_size", 4096));
-    cfg_.full_attn_interval    = static_cast<int>(sg.get_u64(pfx + "full_attention_interval", 4));
-    cfg_.max_ctx               = max_ctx;
-    cfg_.kv_q8_0               = kv_q8_0;
-
-    // Build execution plan: [0..start) + [start..end)*count + [end..n_phys)
-    cfg_.plan.clear();
-    for (int p = 0; p < cfg_.loop_start; ++p) cfg_.plan.push_back(p);
-    for (int c = 0; c < cfg_.loop_count; ++c) {
-        for (int p = cfg_.loop_start; p < cfg_.loop_end; ++p) cfg_.plan.push_back(p);
-    }
-    for (int p = cfg_.loop_end; p < cfg_.n_phys; ++p) cfg_.plan.push_back(p);
-    cfg_.n_visits = static_cast<int>(cfg_.plan.size());
-
-    cfg_.phys_is_recr.resize(cfg_.n_phys);
-    for (int p = 0; p < cfg_.n_phys; ++p) {
-        cfg_.phys_is_recr[p] = ((p + 1) % cfg_.full_attn_interval != 0);
-    }
+    cfg_ = parse_sensenova_loop_config(sg, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16);
 
     auto gguf_blk_prefix = [&](int phys) -> std::string {
-        const int shifted = (phys < cfg_.loop_end) ? phys : (phys + extra_visits);
-        const std::string sp = "blk." + std::to_string(shifted) + ".";
-        if (sg.find_tensor(sp + "attn_norm.weight").info != nullptr) return sp;
-        return "blk." + std::to_string(phys) + ".";
+        return sensenova_gguf_blk_prefix(sg, cfg_, phys);
     };
 
     const std::string mtp_pfx = "blk." + std::to_string(cfg_.n_visits) + ".";
     has_mtp_ = load_mtp && cfg_.n_nextn >= 1 && (sg.find_tensor(mtp_pfx + "nextn.eh_proj.weight").info != nullptr);
 
     // Compute YaRN inverse frequencies on host
-    const std::vector<float> h_inv_freq = compute_yarn_inv_freq(
+    const std::vector<float> h_inv_freq = compute_sensenova_yarn_inv_freq(
         cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rope_yarn_factor, cfg_.rope_orig_ctx, cfg_.yarn_mscale);
 
     // Partition 32 physical layers across GPUs
@@ -565,14 +475,6 @@ void SenseNovaLoopModel::run_visit_segment(size_t seg_idx, int T, bool run_argma
     double ms_mhc = 0, ms_gdn_proj = 0, ms_gdn_core = 0, ms_gdn_out = 0;
     double ms_gqa_qkv = 0, ms_gqa_attn = 0, ms_gqa_out = 0;
     double ms_ffn = 0, ms_lm = 0;
-    auto prof_mark = [&](double & acc, auto && fn) {
-        if (!do_prof) { fn(); return; }
-        cudaStreamSynchronize(st);
-        const auto t0 = std::chrono::steady_clock::now();
-        fn();
-        cudaStreamSynchronize(st);
-        acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    };
 
     // Fast Q8_0 single linear helper using sm_60 smem-cached kernel when T <= 2
     auto run_linear_fast = [&](const DeviceTensor & W, const float * d_x, float * d_y) {
@@ -606,255 +508,311 @@ void SenseNovaLoopModel::run_visit_segment(size_t seg_idx, int T, bool run_argma
         launch_embedding_lookup(tok_embd_, rt.d_tokens, rt.d_cur, H, 1, T, st);
     }
 
-    bool next_mhc_part_ready = false;
+    struct CudaOps {
+        SenseNovaLoopModel * self;
+        GpuRuntime & rt;
+        cudaStream_t st;
+        int sm, H, d_q, conv_dim, qkvz_dim, prep_mode, kv_len_max;
+        float attn_scale, gdn_scale;
+        bool fast_dec, save_gdn_snap, do_prof;
+        void * d_mhc_part;
+        void * d_act_prep;
+        size_t work_scratch_b;
+        double & ms_mhc;
+        double & ms_gdn_proj;
+        double & ms_gdn_core;
+        double & ms_gdn_out;
+        double & ms_gqa_qkv;
+        double & ms_gqa_attn;
+        double & ms_gqa_out;
+        double & ms_ffn;
+        bool next_mhc_part_ready = false;
+        bool attn_q8_ready = false;
+        bool ffn_q8_ready = false;
 
-    for (int v = seg.visit_start; v < seg.visit_end; ++v) {
-        const int phys = cfg_.plan[v];
-        const auto & L = layers_[phys];
-
-        const bool attn_q8_ready = fast_dec && (L.is_recr
-            ? (L.wqkv_gate.valid() && L.wqkv_gate.dtype == DType::Q8_0 && L.wqkv_gate.is_soa &&
-               L.ssm_beta_alpha.valid() && L.ssm_beta_alpha.dtype == DType::Q8_0 && L.ssm_beta_alpha.is_soa)
-            : (L.wq.dtype == DType::Q8_0 && L.wq.is_soa && L.wk.dtype == DType::Q8_0 && L.wk.is_soa &&
-               L.wv.dtype == DType::Q8_0 && L.wv.is_soa));
-        const bool ffn_q8_ready = fast_dec &&
-            L.ffn_gate.dtype == DType::Q8_0 && L.ffn_gate.is_soa &&
-            L.ffn_up.dtype == DType::Q8_0 && L.ffn_up.is_soa &&
-            L.ffn_down.dtype == DType::Q8_0 && L.ffn_down.is_soa;
-
-        // 1. Pre-attention mHC (layers [4..28)) or standard RMSNorm — fused with direct Q8 activation prep!
-        if (L.has_mhc) {
-            prof_mark(ms_mhc, [&]() {
-                if (phys == cfg_.mhc_start) {
-                    launch_sensenova_mhc_enter(rt.d_cur, rt.d_res, H, T, st);
-                    next_mhc_part_ready = false;
+        void run_linear_fast(const DeviceTensor & W, const float * d_x, float * d_y, int T_cur) {
+            if ((T_cur == 1 || T_cur == 2) && sm == 60 && W.dtype == DType::Q8_0 && W.is_soa) {
+                launch_q8_0_prep_x_sm60_h2(d_x, rt.d_scratch, static_cast<int>(W.ne[0]), T_cur, st);
+                if (!try_launch_sensenova_q8_0_sm60_smem_prepped(W, rt.d_scratch, d_y, T_cur, st)) {
+                    launch_linear_q8_0_sm60_h2_prepped(W, rt.d_scratch, d_y, T_cur, st);
                 }
-                launch_sensenova_mhc_pre_rmsnorm(
-                    rt.cublas, rt.d_res,
-                    static_cast<const float *>(L.hc_attn_w.ptr),
-                    static_cast<const float *>(L.hc_attn_b.ptr),
-                    static_cast<const float *>(L.attn_norm.ptr),
-                    rt.d_mhc_ctrl, rt.d_x_norm,
-                    (T <= 4) ? d_mhc_part : rt.d_scratch,
-                    H, T, cfg_.mhc_iterations, cfg_.mhc_fixed_identity,
-                    cfg_.mhc_pre_scale, cfg_.rms_eps,
-                    (T <= 4) && next_mhc_part_ready, st,
-                    attn_q8_ready ? rt.d_scratch : nullptr,
-                    attn_q8_ready ? prep_mode : 0);
-                next_mhc_part_ready = false;
-            });
-        } else if (attn_q8_ready) {
-            launch_sensenova_rmsnorm_prep(
-                rt.d_cur, nullptr, static_cast<const float *>(L.attn_norm.ptr),
-                rt.d_scratch, nullptr, H, T, cfg_.rms_eps, false, prep_mode, st);
-        } else {
-            launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_x_norm, H, T, cfg_.rms_eps, st);
+                return;
+            }
+            launch_linear(rt.cublas, W, d_x, d_y, T_cur, rt.d_scratch, rt.scratch_bytes, st);
         }
 
-        // 2. Attention branch: GDN Linear Attention OR Full GQA
-        if (L.is_recr) {
-            prof_mark(ms_gdn_proj, [&]() {
+        void run_prepped_q8(const DeviceTensor & W, float * d_y, int T_cur) {
+            if (sm == 60) {
+                if (!try_launch_sensenova_q8_0_sm60_smem_prepped(W, rt.d_scratch, d_y, T_cur, st)) {
+                    launch_linear_q8_0_sm60_h2_prepped(W, rt.d_scratch, d_y, T_cur, st);
+                }
+            } else {
+                launch_linear_q8_0_prequant(W, rt.d_scratch, d_y, T_cur, st);
+            }
+        }
+
+        void pre_attn_norm(int /*v*/, int phys, bool is_recr, bool has_mhc, int T_cur) {
+            const auto & L   = self->layers_[phys];
+            const auto & cfg = self->cfg_;
+            attn_q8_ready = fast_dec && (is_recr
+                ? (L.wqkv_gate.valid() && L.wqkv_gate.dtype == DType::Q8_0 && L.wqkv_gate.is_soa &&
+                   L.ssm_beta_alpha.valid() && L.ssm_beta_alpha.dtype == DType::Q8_0 && L.ssm_beta_alpha.is_soa)
+                : (L.wq.dtype == DType::Q8_0 && L.wq.is_soa && L.wk.dtype == DType::Q8_0 && L.wk.is_soa &&
+                   L.wv.dtype == DType::Q8_0 && L.wv.is_soa));
+            ffn_q8_ready = fast_dec &&
+                L.ffn_gate.dtype == DType::Q8_0 && L.ffn_gate.is_soa &&
+                L.ffn_up.dtype == DType::Q8_0 && L.ffn_up.is_soa &&
+                L.ffn_down.dtype == DType::Q8_0 && L.ffn_down.is_soa;
+
+            if (has_mhc) {
+                sn_prof_mark(do_prof, st, ms_mhc, [&]() {
+                    if (phys == cfg.mhc_start) {
+                        launch_sensenova_mhc_enter(rt.d_cur, rt.d_res, H, T_cur, st);
+                        next_mhc_part_ready = false;
+                    }
+                    launch_sensenova_mhc_pre_rmsnorm(
+                        rt.cublas, rt.d_res,
+                        static_cast<const float *>(L.hc_attn_w.ptr),
+                        static_cast<const float *>(L.hc_attn_b.ptr),
+                        static_cast<const float *>(L.attn_norm.ptr),
+                        rt.d_mhc_ctrl, rt.d_x_norm,
+                        (T_cur <= 4) ? d_mhc_part : rt.d_scratch,
+                        H, T_cur, cfg.mhc_iterations, cfg.mhc_fixed_identity,
+                        cfg.mhc_pre_scale, cfg.rms_eps,
+                        (T_cur <= 4) && next_mhc_part_ready, st,
+                        attn_q8_ready ? rt.d_scratch : nullptr,
+                        attn_q8_ready ? prep_mode : 0);
+                    next_mhc_part_ready = false;
+                });
+            } else if (attn_q8_ready) {
+                launch_sensenova_rmsnorm_prep(
+                    rt.d_cur, nullptr, static_cast<const float *>(L.attn_norm.ptr),
+                    rt.d_scratch, nullptr, H, T_cur, cfg.rms_eps, false, prep_mode, st);
+            } else {
+                launch_rmsnorm(rt.d_cur, static_cast<const float *>(L.attn_norm.ptr), rt.d_x_norm, H, T_cur, cfg.rms_eps, st);
+            }
+        }
+
+        void gdn_block(int v, int phys, int T_cur) {
+            const auto & L   = self->layers_[phys];
+            const auto & cfg = self->cfg_;
+            sn_prof_mark(do_prof, st, ms_gdn_proj, [&]() {
                 if (attn_q8_ready) {
-                    run_prepped_q8(L.wqkv_gate,      rt.d_qkvz);
-                    run_prepped_q8(L.ssm_beta_alpha, rt.d_ba);
+                    run_prepped_q8(L.wqkv_gate,      rt.d_qkvz, T_cur);
+                    run_prepped_q8(L.ssm_beta_alpha, rt.d_ba,   T_cur);
                 } else if (L.wqkv_gate.valid() && L.ssm_beta_alpha.valid()) {
                     const DeviceTensor * ws[2] = {&L.wqkv_gate, &L.ssm_beta_alpha};
                     float * ys[2] = {rt.d_qkvz, rt.d_ba};
-                    if (!(sm == 60 && T >= 16 && try_launch_sensenova_multi_prefill_sm60_f16(
-                            rt.cublas, ws, ys, 2, rt.d_x_norm, T, rt.d_scratch, work_scratch_b, st))) {
-                        launch_linear(rt.cublas, L.wqkv_gate,      rt.d_x_norm, rt.d_qkvz, T, rt.d_scratch, work_scratch_b, st);
-                        launch_linear(rt.cublas, L.ssm_beta_alpha, rt.d_x_norm, rt.d_ba,   T, rt.d_scratch, work_scratch_b, st);
+                    if (!(sm == 60 && T_cur >= 16 && try_launch_sensenova_multi_prefill_sm60_f16(
+                            rt.cublas, ws, ys, 2, rt.d_x_norm, T_cur, rt.d_scratch, work_scratch_b, st))) {
+                        launch_linear(rt.cublas, L.wqkv_gate,      rt.d_x_norm, rt.d_qkvz, T_cur, rt.d_scratch, work_scratch_b, st);
+                        launch_linear(rt.cublas, L.ssm_beta_alpha, rt.d_x_norm, rt.d_ba,   T_cur, rt.d_scratch, work_scratch_b, st);
                     }
                 } else {
-                    launch_linear(rt.cublas, L.wqkv,      rt.d_x_norm, rt.d_qkv_conv,      T, rt.d_scratch, work_scratch_b, st);
-                    launch_linear(rt.cublas, L.wgate,     rt.d_x_norm, rt.d_qkvz + conv_dim, T, rt.d_scratch, work_scratch_b, st);
-                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha,         T, rt.d_scratch, work_scratch_b, st);
-                    launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,          T, rt.d_scratch, work_scratch_b, st);
+                    launch_linear(rt.cublas, L.wqkv,      rt.d_x_norm, rt.d_qkv_conv,       T_cur, rt.d_scratch, work_scratch_b, st);
+                    launch_linear(rt.cublas, L.wgate,     rt.d_x_norm, rt.d_qkvz + conv_dim, T_cur, rt.d_scratch, work_scratch_b, st);
+                    launch_linear(rt.cublas, L.ssm_alpha, rt.d_x_norm, rt.d_alpha,          T_cur, rt.d_scratch, work_scratch_b, st);
+                    launch_linear(rt.cublas, L.ssm_beta,  rt.d_x_norm, rt.d_beta,           T_cur, rt.d_scratch, work_scratch_b, st);
                 }
             });
 
             const bool gdn_out_q8_ready = fast_dec && L.ssm_out.dtype == DType::Q8_0 && L.ssm_out.is_soa;
-            prof_mark(ms_gdn_core, [&]() {
+            sn_prof_mark(do_prof, st, ms_gdn_core, [&]() {
                 if (L.ssm_beta_alpha.valid()) {
                     launch_sensenova_gdn_gate_beta_packed(
                         rt.d_ba, static_cast<const float *>(L.ssm_dt.ptr),
                         static_cast<const float *>(L.ssm_a.ptr),
-                        rt.d_alpha, rt.d_beta, T, cfg_.ssm_dt_rank, st);
+                        rt.d_alpha, rt.d_beta, T_cur, cfg.ssm_dt_rank, st);
                 } else {
                     launch_qwen_gdn_gate_and_beta(
                         rt.d_alpha, static_cast<const float *>(L.ssm_dt.ptr),
                         static_cast<const float *>(L.ssm_a.ptr),
-                        rt.d_beta, T, cfg_.ssm_dt_rank, st);
+                        rt.d_beta, T_cur, cfg.ssm_dt_rank, st);
                 }
 
                 launch_sensenova_gdn_conv_and_recurrence(
                     rt.d_qkvz, static_cast<const float *>(L.ssm_conv1d.ptr),
-                    gdn_conv_[v], rt.d_qkv_conv,
+                    self->gdn_conv_[v], rt.d_qkv_conv,
                     rt.d_alpha, rt.d_beta,
-                    gdn_state_[v], rt.d_gdn_out,
-                    T, cfg_.ssm_n_group, cfg_.ssm_dt_rank, qkvz_dim, cfg_.rms_eps, gdn_scale, st,
-                    save_gdn_snap ? gdn_conv_snap_[v] : nullptr,
-                    save_gdn_snap ? gdn_state_snap_[v] : nullptr);
+                    self->gdn_state_[v], rt.d_gdn_out,
+                    T_cur, cfg.ssm_n_group, cfg.ssm_dt_rank, qkvz_dim, cfg.rms_eps, gdn_scale, st,
+                    save_gdn_snap ? self->gdn_conv_snap_[v] : nullptr,
+                    save_gdn_snap ? self->gdn_state_snap_[v] : nullptr);
 
                 launch_sensenova_rms_norm_silu_gate_d128_strided(
                     rt.d_gdn_out, static_cast<const float *>(L.ssm_norm.ptr),
-                    rt.d_qkvz, T, cfg_.ssm_dt_rank, qkvz_dim, conv_dim, cfg_.rms_eps, st,
+                    rt.d_qkvz, T_cur, cfg.ssm_dt_rank, qkvz_dim, conv_dim, cfg.rms_eps, st,
                     gdn_out_q8_ready ? rt.d_scratch : nullptr,
                     gdn_out_q8_ready ? prep_mode : 0);
             });
 
-            prof_mark(ms_gdn_out, [&]() {
-                if (gdn_out_q8_ready) run_prepped_q8(L.ssm_out, rt.d_sub_out);
-                else run_linear_fast(L.ssm_out, rt.d_gdn_out, rt.d_sub_out);
+            sn_prof_mark(do_prof, st, ms_gdn_out, [&]() {
+                if (gdn_out_q8_ready) run_prepped_q8(L.ssm_out, rt.d_sub_out, T_cur);
+                else run_linear_fast(L.ssm_out, rt.d_gdn_out, rt.d_sub_out, T_cur);
             });
-        } else {
-            prof_mark(ms_gqa_qkv, [&]() {
+        }
+
+        void gqa_block(int v, int phys, int T_cur) {
+            const auto & L   = self->layers_[phys];
+            const auto & cfg = self->cfg_;
+            sn_prof_mark(do_prof, st, ms_gqa_qkv, [&]() {
                 if (attn_q8_ready) {
-                    run_prepped_q8(L.wq, rt.d_q_full);
-                    run_prepped_q8(L.wk, rt.d_k);
-                    run_prepped_q8(L.wv, rt.d_v);
+                    run_prepped_q8(L.wq, rt.d_q_full, T_cur);
+                    run_prepped_q8(L.wk, rt.d_k,      T_cur);
+                    run_prepped_q8(L.wv, rt.d_v,      T_cur);
                 } else {
                     const DeviceTensor * ws[3] = {&L.wq, &L.wk, &L.wv};
                     float * ys[3] = {rt.d_q_full, rt.d_k, rt.d_v};
-                    if (!(sm == 60 && T >= 16 && try_launch_sensenova_multi_prefill_sm60_f16(
-                            rt.cublas, ws, ys, 3, rt.d_x_norm, T, rt.d_scratch, work_scratch_b, st))) {
-                        launch_linear(rt.cublas, L.wq, rt.d_x_norm, rt.d_q_full, T, rt.d_scratch, work_scratch_b, st);
-                        launch_linear(rt.cublas, L.wk, rt.d_x_norm, rt.d_k,      T, rt.d_scratch, work_scratch_b, st);
-                        launch_linear(rt.cublas, L.wv, rt.d_x_norm, rt.d_v,      T, rt.d_scratch, work_scratch_b, st);
+                    if (!(sm == 60 && T_cur >= 16 && try_launch_sensenova_multi_prefill_sm60_f16(
+                            rt.cublas, ws, ys, 3, rt.d_x_norm, T_cur, rt.d_scratch, work_scratch_b, st))) {
+                        launch_linear(rt.cublas, L.wq, rt.d_x_norm, rt.d_q_full, T_cur, rt.d_scratch, work_scratch_b, st);
+                        launch_linear(rt.cublas, L.wk, rt.d_x_norm, rt.d_k,      T_cur, rt.d_scratch, work_scratch_b, st);
+                        launch_linear(rt.cublas, L.wv, rt.d_x_norm, rt.d_v,      T_cur, rt.d_scratch, work_scratch_b, st);
                     }
                 }
             });
 
             const bool gqa_out_q8_ready = fast_dec && L.wo.dtype == DType::Q8_0 && L.wo.is_soa;
-            prof_mark(ms_gqa_attn, [&]() {
+            sn_prof_mark(do_prof, st, ms_gqa_attn, [&]() {
                 launch_sensenova_qgate_split_norm_yarn_rope_d256(
                     rt.d_q_full, static_cast<const float *>(L.attn_q_norm.ptr),
                     rt.d_pos, rt.d_inv_freq, rt.d_q, rt.d_gate,
-                    T, cfg_.n_head, cfg_.rope_dim, cfg_.rms_eps, cfg_.yarn_mscale, st);
+                    T_cur, cfg.n_head, cfg.rope_dim, cfg.rms_eps, cfg.yarn_mscale, st);
                 launch_sensenova_k_norm_yarn_rope_d256(
                     rt.d_k, static_cast<const float *>(L.attn_k_norm.ptr),
                     rt.d_pos, rt.d_inv_freq,
-                    T, cfg_.n_head_kv, cfg_.rope_dim, cfg_.rms_eps, cfg_.yarn_mscale, st);
-                launch_gqa_kv_write_d256(rt.d_k, rt.d_v, k_cache_[v], v_cache_[v], cfg_.kv_q8_0,
-                                         rt.d_pos, T, cfg_.n_head_kv, st);
-                launch_gqa_attn_d256(rt.d_q, k_cache_[v], v_cache_[v], cfg_.kv_q8_0,
+                    T_cur, cfg.n_head_kv, cfg.rope_dim, cfg.rms_eps, cfg.yarn_mscale, st);
+                launch_gqa_kv_write_d256(rt.d_k, rt.d_v, self->k_cache_[v], self->v_cache_[v], cfg.kv_q8_0,
+                                         rt.d_pos, T_cur, cfg.n_head_kv, st);
+                launch_gqa_attn_d256(rt.d_q, self->k_cache_[v], self->v_cache_[v], cfg.kv_q8_0,
                                      rt.d_pos, rt.d_attn_out, rt.d_scratch, work_scratch_b,
-                                     T, cfg_.n_head, cfg_.n_head_kv, attn_scale, rt.cublas, kv_len_max, st);
+                                     T_cur, cfg.n_head, cfg.n_head_kv, attn_scale, rt.cublas, kv_len_max, st);
                 if (gqa_out_q8_ready) {
-                    launch_sensenova_sigmoid_gate_mul_prep(rt.d_attn_out, rt.d_gate, rt.d_scratch, d_q, T, prep_mode, st);
+                    launch_sensenova_sigmoid_gate_mul_prep(rt.d_attn_out, rt.d_gate, rt.d_scratch, d_q, T_cur, prep_mode, st);
                 } else {
-                    launch_inkling2_sigmoid_gate_mul(rt.d_attn_out, rt.d_gate, static_cast<int64_t>(T) * d_q, st);
+                    launch_inkling2_sigmoid_gate_mul(rt.d_attn_out, rt.d_gate, static_cast<int64_t>(T_cur) * d_q, st);
                 }
             });
 
-            prof_mark(ms_gqa_out, [&]() {
-                if (gqa_out_q8_ready) run_prepped_q8(L.wo, rt.d_sub_out);
-                else run_linear_fast(L.wo, rt.d_attn_out, rt.d_sub_out);
+            sn_prof_mark(do_prof, st, ms_gqa_out, [&]() {
+                if (gqa_out_q8_ready) run_prepped_q8(L.wo, rt.d_sub_out, T_cur);
+                else run_linear_fast(L.wo, rt.d_attn_out, rt.d_sub_out, T_cur);
             });
         }
 
-        // 3. Attention residual merge + Pre-FFN mHC / Post-attention RMSNorm (+ direct Q8 prep!)
-        if (L.has_mhc) {
-            prof_mark(ms_mhc, [&]() {
-                if (T <= 4) {
-                    launch_sensenova_mhc_merge_router_part(
-                        rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res,
-                        static_cast<const float *>(L.hc_ffn_w.ptr), d_mhc_part, H, T, st);
-                    launch_sensenova_mhc_pre_rmsnorm(
-                        rt.cublas, rt.d_res,
-                        static_cast<const float *>(L.hc_ffn_w.ptr),
-                        static_cast<const float *>(L.hc_ffn_b.ptr),
-                        static_cast<const float *>(L.post_attn_norm.ptr),
-                        rt.d_mhc_ctrl, rt.d_x_norm, d_mhc_part,
-                        H, T, cfg_.mhc_iterations, cfg_.mhc_fixed_identity,
-                        cfg_.mhc_pre_scale, cfg_.rms_eps, true, st,
-                        ffn_q8_ready ? rt.d_scratch : nullptr,
-                        ffn_q8_ready ? prep_mode : 0);
-                } else {
-                    launch_sensenova_mhc_merge(rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res, H, T, st);
-                    launch_sensenova_mhc_pre_rmsnorm(
-                        rt.cublas, rt.d_res,
-                        static_cast<const float *>(L.hc_ffn_w.ptr),
-                        static_cast<const float *>(L.hc_ffn_b.ptr),
-                        static_cast<const float *>(L.post_attn_norm.ptr),
-                        rt.d_mhc_ctrl, rt.d_x_norm, rt.d_scratch,
-                        H, T, cfg_.mhc_iterations, cfg_.mhc_fixed_identity,
-                        cfg_.mhc_pre_scale, cfg_.rms_eps, false, st);
-                }
-            });
-        } else if (ffn_q8_ready) {
-            launch_sensenova_rmsnorm_prep(
-                rt.d_cur, rt.d_sub_out, static_cast<const float *>(L.post_attn_norm.ptr),
-                rt.d_scratch, nullptr, H, T, cfg_.rms_eps, true, prep_mode, st);
-        } else {
-            launch_add_rmsnorm(rt.d_cur, rt.d_sub_out, static_cast<const float *>(L.post_attn_norm.ptr),
-                               rt.d_x_norm, H, T, cfg_.rms_eps, st);
-        }
-
-        // 4. Dense SwiGLU FFN (fused decode OR pure-FP16 prefill on sm_60!)
-        prof_mark(ms_ffn, [&]() {
-            if (ffn_q8_ready) {
-                if (!try_launch_sensenova_swiglu_q8_0_fused(L.ffn_gate, L.ffn_up, L.ffn_down,
-                                                            rt.d_scratch, d_act_prep, rt.d_sub_out, T, sm, st)) {
-                    launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T, rt.d_scratch, work_scratch_b, st);
-                    launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T, rt.d_scratch, work_scratch_b, st);
-                    launch_silu_mul(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T) * cfg_.n_ff, st);
-                    launch_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub_out, T, rt.d_scratch, work_scratch_b, st);
-                }
-            } else if (sm == 60 && T >= 16 &&
-                       try_launch_sensenova_ffn_prefill_sm60_f16(
-                           rt.cublas, L.ffn_gate, L.ffn_up, L.ffn_down,
-                           rt.d_x_norm, rt.d_sub_out, T, rt.d_scratch, work_scratch_b, st)) {
-                // done in pure FP16!
-            } else {
-                launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T, rt.d_scratch, work_scratch_b, st);
-                launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T, rt.d_scratch, work_scratch_b, st);
-                launch_silu_mul(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T) * cfg_.n_ff, st);
-                launch_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub_out, T, rt.d_scratch, work_scratch_b, st);
-            }
-        });
-
-        // 5. FFN residual merge (+ leave at mhc_end - 1, OR fuse with next layer's mHC router!)
-        const bool has_hook = (hook_ != nullptr && hook_->hooks_layer(v));
-        if (L.has_mhc) {
-            prof_mark(ms_mhc, [&]() {
-                if (phys == cfg_.mhc_end - 1) {
-                    launch_sensenova_mhc_merge_leave(rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_cur, H, T, st);
-                    next_mhc_part_ready = false;
-                } else {
-                    const bool can_fuse_next = (T <= 4) && !has_hook && (v + 1 < seg.visit_end) &&
-                                               layers_[cfg_.plan[v + 1]].has_mhc &&
-                                               (cfg_.plan[v + 1] != cfg_.mhc_start);
-                    if (can_fuse_next) {
-                        const auto & Lnext = layers_[cfg_.plan[v + 1]];
+        void post_attn_pre_ffn(int /*v*/, int phys, bool has_mhc, int T_cur) {
+            const auto & L   = self->layers_[phys];
+            const auto & cfg = self->cfg_;
+            if (has_mhc) {
+                sn_prof_mark(do_prof, st, ms_mhc, [&]() {
+                    if (T_cur <= 4) {
                         launch_sensenova_mhc_merge_router_part(
                             rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res,
-                            static_cast<const float *>(Lnext.hc_attn_w.ptr), d_mhc_part, H, T, st);
-                        next_mhc_part_ready = true;
+                            static_cast<const float *>(L.hc_ffn_w.ptr), d_mhc_part, H, T_cur, st);
+                        launch_sensenova_mhc_pre_rmsnorm(
+                            rt.cublas, rt.d_res,
+                            static_cast<const float *>(L.hc_ffn_w.ptr),
+                            static_cast<const float *>(L.hc_ffn_b.ptr),
+                            static_cast<const float *>(L.post_attn_norm.ptr),
+                            rt.d_mhc_ctrl, rt.d_x_norm, d_mhc_part,
+                            H, T_cur, cfg.mhc_iterations, cfg.mhc_fixed_identity,
+                            cfg.mhc_pre_scale, cfg.rms_eps, true, st,
+                            ffn_q8_ready ? rt.d_scratch : nullptr,
+                            ffn_q8_ready ? prep_mode : 0);
                     } else {
-                        launch_sensenova_mhc_merge(rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res, H, T, st);
-                        next_mhc_part_ready = false;
+                        launch_sensenova_mhc_merge(rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res, H, T_cur, st);
+                        launch_sensenova_mhc_pre_rmsnorm(
+                            rt.cublas, rt.d_res,
+                            static_cast<const float *>(L.hc_ffn_w.ptr),
+                            static_cast<const float *>(L.hc_ffn_b.ptr),
+                            static_cast<const float *>(L.post_attn_norm.ptr),
+                            rt.d_mhc_ctrl, rt.d_x_norm, rt.d_scratch,
+                            H, T_cur, cfg.mhc_iterations, cfg.mhc_fixed_identity,
+                            cfg.mhc_pre_scale, cfg.rms_eps, false, st);
                     }
-                }
-            });
-            if (has_hook) {
-                if (phys == cfg_.mhc_end - 1) {
-                    hook_->on_post_layer(v, rt.device, rt.d_cur, T, H, 1, st);
-                } else {
-                    hook_->on_post_layer(v, rt.device, rt.d_res, T, H, cfg_.mhc_streams, st);
-                }
-            }
-        } else {
-            launch_add_inplace(rt.d_cur, rt.d_sub_out, static_cast<int64_t>(T) * H, st);
-            if (has_hook) {
-                hook_->on_post_layer(v, rt.device, rt.d_cur, T, H, 1, st);
+                });
+            } else if (ffn_q8_ready) {
+                launch_sensenova_rmsnorm_prep(
+                    rt.d_cur, rt.d_sub_out, static_cast<const float *>(L.post_attn_norm.ptr),
+                    rt.d_scratch, nullptr, H, T_cur, cfg.rms_eps, true, prep_mode, st);
+            } else {
+                launch_add_rmsnorm(rt.d_cur, rt.d_sub_out, static_cast<const float *>(L.post_attn_norm.ptr),
+                                   rt.d_x_norm, H, T_cur, cfg.rms_eps, st);
             }
         }
-    }
+
+        void dense_ffn_block(int /*v*/, int phys, int T_cur) {
+            const auto & L   = self->layers_[phys];
+            const auto & cfg = self->cfg_;
+            sn_prof_mark(do_prof, st, ms_ffn, [&]() {
+                if (ffn_q8_ready) {
+                    if (!try_launch_sensenova_swiglu_q8_0_fused(L.ffn_gate, L.ffn_up, L.ffn_down,
+                                                                rt.d_scratch, d_act_prep, rt.d_sub_out, T_cur, sm, st)) {
+                        launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T_cur, rt.d_scratch, work_scratch_b, st);
+                        launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T_cur, rt.d_scratch, work_scratch_b, st);
+                        launch_silu_mul(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T_cur) * cfg.n_ff, st);
+                        launch_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub_out, T_cur, rt.d_scratch, work_scratch_b, st);
+                    }
+                } else if (sm == 60 && T_cur >= 16 &&
+                           try_launch_sensenova_ffn_prefill_sm60_f16(
+                               rt.cublas, L.ffn_gate, L.ffn_up, L.ffn_down,
+                               rt.d_x_norm, rt.d_sub_out, T_cur, rt.d_scratch, work_scratch_b, st)) {
+                    // done in pure FP16!
+                } else {
+                    launch_linear(rt.cublas, L.ffn_gate, rt.d_x_norm, rt.d_ff_gate, T_cur, rt.d_scratch, work_scratch_b, st);
+                    launch_linear(rt.cublas, L.ffn_up,   rt.d_x_norm, rt.d_ff_up,   T_cur, rt.d_scratch, work_scratch_b, st);
+                    launch_silu_mul(rt.d_ff_gate, rt.d_ff_up, rt.d_ff_gate, static_cast<int64_t>(T_cur) * cfg.n_ff, st);
+                    launch_linear(rt.cublas, L.ffn_down, rt.d_ff_gate, rt.d_sub_out, T_cur, rt.d_scratch, work_scratch_b, st);
+                }
+            });
+        }
+
+        void post_ffn_merge(int v, int phys, bool has_mhc, bool has_hook, int visit_end, int T_cur) {
+            const auto & cfg = self->cfg_;
+            if (has_mhc) {
+                sn_prof_mark(do_prof, st, ms_mhc, [&]() {
+                    if (phys == cfg.mhc_end - 1) {
+                        launch_sensenova_mhc_merge_leave(rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_cur, H, T_cur, st);
+                        next_mhc_part_ready = false;
+                    } else {
+                        const bool can_fuse_next = (T_cur <= 4) && !has_hook && (v + 1 < visit_end) &&
+                                                   self->layers_[cfg.plan[v + 1]].has_mhc &&
+                                                   (cfg.plan[v + 1] != cfg.mhc_start);
+                        if (can_fuse_next) {
+                            const auto & Lnext = self->layers_[cfg.plan[v + 1]];
+                            launch_sensenova_mhc_merge_router_part(
+                                rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res,
+                                static_cast<const float *>(Lnext.hc_attn_w.ptr), d_mhc_part, H, T_cur, st);
+                            next_mhc_part_ready = true;
+                        } else {
+                            launch_sensenova_mhc_merge(rt.d_res, rt.d_sub_out, rt.d_mhc_ctrl, rt.d_res, H, T_cur, st);
+                            next_mhc_part_ready = false;
+                        }
+                    }
+                });
+            } else {
+                launch_add_inplace(rt.d_cur, rt.d_sub_out, static_cast<int64_t>(T_cur) * H, st);
+            }
+        }
+
+        void invoke_layer_hook(int v, int phys, bool has_mhc, int T_cur, LayerHook * hook) {
+            if (has_mhc && phys != self->cfg_.mhc_end - 1) {
+                hook->on_post_layer(v, rt.device, rt.d_res, T_cur, H, self->cfg_.mhc_streams, st);
+            } else {
+                hook->on_post_layer(v, rt.device, rt.d_cur, T_cur, H, 1, st);
+            }
+        }
+    };
+
+    CudaOps ops{this, rt, st, sm, H, d_q, conv_dim, qkvz_dim, prep_mode, kv_len_max,
+                attn_scale, gdn_scale, fast_dec, save_gdn_snap, do_prof,
+                d_mhc_part, d_act_prep, work_scratch_b,
+                ms_mhc, ms_gdn_proj, ms_gdn_core, ms_gdn_out, ms_gqa_qkv, ms_gqa_attn, ms_gqa_out, ms_ffn};
+    run_sensenova_loop_visits(ops, cfg_, hook_, seg.visit_start, seg.visit_end, T);
 
     // 6. Final RMSNorm -> save h_nextn -> LM head
     if (seg_idx + 1 == segments_.size() && (compute_logits || has_mtp_)) {
-        prof_mark(ms_lm, [&]() {
+        sn_prof_mark(do_prof, st, ms_lm, [&]() {
             if (compute_logits && run_argmax && fast_dec && output_.dtype == DType::Q8_0 && output_.is_soa) {
                 launch_sensenova_rmsnorm_prep(
                     rt.d_cur, nullptr, static_cast<const float *>(output_norm_.ptr),
@@ -1002,7 +960,7 @@ void SenseNovaLoopModel::embed_tokens_to_last_dev(const int32_t * h_tokens, int 
 
 void SenseNovaLoopModel::capture_decode_graphs() {
     invalidate_graphs();
-    if (!use_cuda_graphs_) return;
+    if (!use_cuda_graphs_ || hook_ != nullptr) return;
     for (size_t si = 0; si < segments_.size(); ++si) {
         auto & rt = runtimes_[segments_[si].gpu_idx];
         cuda_ok(cudaSetDevice(rt.device), "sn cap setDevice");

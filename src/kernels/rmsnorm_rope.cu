@@ -122,6 +122,25 @@ __global__ void embd_lookup_f16_kernel(
     }
 }
 
+__global__ void embd_lookup_bf16_kernel(
+    const uint16_t * __restrict__ table,
+    const int32_t *  __restrict__ tokens,
+    float *          __restrict__ out,
+    int n_embd, int hc_mult, int n_tokens) {
+
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tok = tokens[t];
+    const uint16_t * row = table + static_cast<size_t>(tok) * n_embd;
+
+    for (int idx = threadIdx.x; idx < n_embd; idx += blockDim.x) {
+        const float val = __uint_as_float(static_cast<uint32_t>(row[idx]) << 16);
+        for (int h = 0; h < hc_mult; ++h) {
+            out[(static_cast<size_t>(t) * hc_mult + h) * n_embd + idx] = val;
+        }
+    }
+}
+
 __global__ void rmsnorm_kernel(
     const float * __restrict__ x,
     const float * __restrict__ w,
@@ -296,6 +315,42 @@ __global__ void qk_norm_rope_neox_kernel(
 
         hptr[i]          = x0 * c - x1 * s;
         hptr[i + half_d] = x0 * s + x1 * c;
+    }
+}
+
+__global__ void rope_neox_kernel(
+    float *         __restrict__ x,
+    const int32_t * __restrict__ pos,
+    int n_tokens, int n_heads, int head_dim, float freq_base) {
+
+    const int global_head = blockIdx.x * blockDim.y + threadIdx.y;
+    if (global_head >= n_tokens * n_heads) return;
+
+    const int t = global_head / n_heads;
+    const int p = pos[t];
+    float * hptr = x + static_cast<size_t>(global_head) * head_dim;
+    const int half_d = head_dim >> 1;
+
+    for (int i = threadIdx.x; i < half_d; i += 32) {
+        const float x0 = hptr[i];
+        const float x1 = hptr[i + half_d];
+        const float exponent = -2.0f * static_cast<float>(i) / static_cast<float>(head_dim);
+        const float theta = static_cast<float>(p) * powf(freq_base, exponent);
+        float c, s;
+        sincosf(theta, &s, &c);
+        hptr[i]          = x0 * c - x1 * s;
+        hptr[i + half_d] = x0 * s + x1 * c;
+    }
+}
+
+__global__ void add_bias_rows_kernel(
+    float *       __restrict__ y,
+    const float * __restrict__ bias,
+    int T, int M) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t tot = static_cast<int64_t>(T) * M;
+    if (idx < tot) {
+        y[idx] += bias[idx % M];
     }
 }
 
@@ -533,6 +588,9 @@ void launch_embedding_lookup(
     } else if (tok_embd.dtype == DType::F16) {
         embd_lookup_f16_kernel<<<n_tokens, threads, 0, stream>>>(
             static_cast<const __half *>(tok_embd.ptr), d_tokens, d_out, n_embd, hc_mult, n_tokens);
+    } else if (tok_embd.dtype == DType::BF16) {
+        embd_lookup_bf16_kernel<<<n_tokens, threads, 0, stream>>>(
+            static_cast<const uint16_t *>(tok_embd.ptr), d_tokens, d_out, n_embd, hc_mult, n_tokens);
     } else {
         throw std::runtime_error("Unsupported token_embd dtype");
     }
@@ -563,6 +621,27 @@ void launch_qk_norm_rope_neox(
     dim3 grid((total_heads + warps_per_block - 1) / warps_per_block);
     qk_norm_rope_neox_kernel<<<grid, block, 0, stream>>>(
         d_x, d_norm_w, d_pos, n_tokens, n_heads, head_dim, rms_eps, rope_freq_base);
+}
+
+void launch_rope_neox(
+    float * d_x, const int32_t * d_pos,
+    int n_tokens, int n_heads, int head_dim,
+    float rope_freq_base, cudaStream_t stream) {
+
+    const int total_heads = n_tokens * n_heads;
+    constexpr int warps_per_block = 4;
+    dim3 block(32, warps_per_block);
+    dim3 grid((total_heads + warps_per_block - 1) / warps_per_block);
+    rope_neox_kernel<<<grid, block, 0, stream>>>(
+        d_x, d_pos, n_tokens, n_heads, head_dim, rope_freq_base);
+}
+
+void launch_add_bias_rows(
+    float * d_y, const float * d_bias, int T, int M, cudaStream_t stream) {
+    const int64_t tot = static_cast<int64_t>(T) * M;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((tot + threads - 1) / threads);
+    add_bias_rows_kernel<<<blocks, threads, 0, stream>>>(d_y, d_bias, T, M);
 }
 
 void launch_maxwell_qk_norm_rope_kv_write(

@@ -3,6 +3,7 @@
 #include "cpu/cpu_kernels.h"
 #include "cpu/cpu_pool.h"
 #include "gguf/sharded.h"
+#include "models/qwen35_config.h"
 
 #include <cstdint>
 #include <string>
@@ -14,41 +15,7 @@ struct LayerHook;
 
 namespace cpu {
 
-struct Qwen35CpuConfig {
-    int   n_blocks             = 32;
-    int   n_layers             = 32;
-    int   n_nextn              = 0;
-    int   n_embd               = 2048;
-    int   n_vocab              = 248320;
-    int   n_head               = 16;
-    int   n_head_kv            = 2;
-    int   head_dim             = 256;
-    int   rope_dim             = 64;
-    float rope_freq_base       = 10000000.0f;
-    float rms_eps              = 1e-6f;
-
-    // GDN linear-attention dimensions
-    int   ssm_d_conv           = 4;
-    int   ssm_d_state          = 128;
-    int   ssm_n_group          = 16;   // n_k_heads
-    int   ssm_dt_rank          = 32;   // n_v_heads
-    int   ssm_d_inner          = 4096; // n_v_heads * ssm_d_state
-    int   full_attn_interval   = 4;
-
-    // Dense or MoE FFN
-    bool  is_dense             = true;
-    int   n_ff                 = 12288;
-    int   n_expert             = 0;
-    int   n_expert_used        = 0;
-    int   n_ff_exp             = 0;
-    int   n_ff_shexp           = 0;
-    float expert_weights_scale = 1.0f;
-
-    int   max_ctx              = 32768;
-    bool  kv_q8_0              = true;
-
-    std::vector<bool> is_recr; // [n_layers]: true = GDN, false = Full GQA
-};
+using Qwen35CpuConfig = rookery::Qwen35Config;
 
 struct Qwen35CpuLayer {
     bool is_recr = false;
@@ -83,8 +50,15 @@ public:
 
     void load(const std::string & gguf_path,
               int max_ctx = 32768,
-              bool kv_q8_0 = true,
+              KvCacheType kv_type = KvCacheType::Q8_0,
               int n_threads = 0);
+
+    void load(const std::string & gguf_path,
+              int max_ctx,
+              bool kv_q8_0,
+              int n_threads = 0) {
+        load(gguf_path, max_ctx, kv_q8_0 ? KvCacheType::Q8_0 : KvCacheType::F16, n_threads);
+    }
 
     void reset_state();
 
@@ -97,7 +71,7 @@ public:
     void restore_gdn_checkpoint(const GdnCheckpoint & cp);
 
     bool has_mtp() const { return false; }
-    void set_layer_hook(LayerHook * /*hook*/) {}
+    void set_layer_hook(LayerHook * hook) { hook_ = hook; }
     void warmup_decode_graphs() {}
 
     void forward(const std::vector<int32_t> & tokens,
@@ -120,6 +94,7 @@ private:
     ShardedGguf                 sg_; // owns zero-copy mmap backing all CpuTensors
     Qwen35CpuConfig             cfg_;
     ThreadPool                  pool_;
+    LayerHook *                 hook_ = nullptr;
 
     CpuTensor                   tok_embd_;
     CpuTensor                   output_norm_;

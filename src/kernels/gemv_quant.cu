@@ -187,15 +187,99 @@ __global__ void gemv_f16_kernel(
     if (row >= N || t >= T) return;
 
     const int lane = threadIdx.x;
-    const __half * w_row = W + static_cast<size_t>(row) * K;
-    const float *  x_row = X + static_cast<size_t>(t) * K;
-
     float acc = 0.0f;
-    for (int k = lane; k < K; k += 32) {
-        acc += __half2float(__ldg(&w_row[k])) * x_row[k];
+    if ((K & 7) == 0) {
+        const uint4 *  w8 = reinterpret_cast<const uint4 *>(W + static_cast<size_t>(row) * K);
+        const float4 * x4 = reinterpret_cast<const float4 *>(X + static_cast<size_t>(t) * K);
+        const int K8 = K >> 3;
+        for (int k = lane; k < K8; k += 32) {
+            const uint4  wp = __ldg(&w8[k]);
+            const float4 xa = x4[k * 2 + 0];
+            const float4 xb = x4[k * 2 + 1];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.w));
+            acc += f0.x * xa.x + f0.y * xa.y + f1.x * xa.z + f1.y * xa.w
+                 + f2.x * xb.x + f2.y * xb.y + f3.x * xb.z + f3.y * xb.w;
+        }
+    } else {
+        const __half * w_row = W + static_cast<size_t>(row) * K;
+        const float *  x_row = X + static_cast<size_t>(t) * K;
+        for (int k = lane; k < K; k += 32) {
+            acc += __half2float(__ldg(&w_row[k])) * x_row[k];
+        }
     }
     acc = warp_sum(acc);
     if (lane == 0) Y[static_cast<size_t>(t) * N + row] = acc;
+}
+
+// High-occupancy 128-bit vectorized F16/BF16 GEMV for T=1 and T=2 (weight-reusing!).
+// 1 CTA of 128 threads per row (for N <= 1024, K % 8 == 0): saturates HBM2 on routers, MSA indexers, and loop controllers!
+template <bool IS_F16, bool T2>
+__global__ void gemv_half_router_kernel(
+    const uint16_t * __restrict__ W,
+    const float *    __restrict__ X,
+    float *          __restrict__ Y,
+    int K, int N) {
+
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int tid  = threadIdx.x; // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int K8   = K >> 3;
+
+    const uint4 *  w8 = reinterpret_cast<const uint4 *>(W + static_cast<size_t>(row) * K);
+    const float4 * x0 = reinterpret_cast<const float4 *>(X);
+    const float4 * x1 = T2 ? (x0 + (K >> 2)) : nullptr;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int k = tid; k < K8; k += 128) {
+        const uint4 wp = __ldg(&w8[k]);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        if constexpr (IS_F16) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&wp.w));
+            w0 = f0.x; w1 = f0.y; w2 = f1.x; w3 = f1.y;
+            w4 = f2.x; w5 = f2.y; w6 = f3.x; w7 = f3.y;
+        } else {
+            w0 = __uint_as_float((wp.x & 0xffffu) << 16);
+            w1 = __uint_as_float(wp.x & 0xffff0000u);
+            w2 = __uint_as_float((wp.y & 0xffffu) << 16);
+            w3 = __uint_as_float(wp.y & 0xffff0000u);
+            w4 = __uint_as_float((wp.z & 0xffffu) << 16);
+            w5 = __uint_as_float(wp.z & 0xffff0000u);
+            w6 = __uint_as_float((wp.w & 0xffffu) << 16);
+            w7 = __uint_as_float(wp.w & 0xffff0000u);
+        }
+        const float4 a0 = __ldg(&x0[k * 2 + 0]);
+        const float4 a1 = __ldg(&x0[k * 2 + 1]);
+        acc0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w
+              + w4 * a1.x + w5 * a1.y + w6 * a1.z + w7 * a1.w;
+        if constexpr (T2) {
+            const float4 b0 = __ldg(&x1[k * 2 + 0]);
+            const float4 b1 = __ldg(&x1[k * 2 + 1]);
+            acc1 += w0 * b0.x + w1 * b0.y + w2 * b0.z + w3 * b0.w
+                  + w4 * b1.x + w5 * b1.y + w6 * b1.z + w7 * b1.w;
+        }
+    }
+    acc0 = warp_sum(acc0);
+    if constexpr (T2) acc1 = warp_sum(acc1);
+
+    __shared__ float s_r0[4];
+    __shared__ float s_r1[4];
+    if (lane == 0) {
+        s_r0[warp] = acc0;
+        if constexpr (T2) s_r1[warp] = acc1;
+    }
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        Y[row] = s_r0[0] + s_r0[1] + s_r0[2] + s_r0[3];
+        if constexpr (T2) Y[N + row] = s_r1[0] + s_r1[1] + s_r1[2] + s_r1[3];
+    }
 }
 
 __global__ void gemv_bf16_kernel(
@@ -1209,6 +1293,28 @@ void launch_linear(
         } else {
             gemv_f32_smem_kernel<false><<<(N + wpb_f - 1) / wpb_f, dim3(32, wpb_f), smem, stream>>>(
                 static_cast<const float *>(W.ptr), d_x, d_y, K, N);
+        }
+        return;
+    }
+
+    if ((W.dtype == DType::F16 || W.dtype == DType::BF16) &&
+        (T == 1 || T == 2) && (K & 7) == 0 && K >= 256 && N <= 2048) {
+        if (W.dtype == DType::F16) {
+            if (T == 2) {
+                gemv_half_router_kernel<true, true><<<N, 128, 0, stream>>>(
+                    static_cast<const uint16_t *>(W.ptr), d_x, d_y, K, N);
+            } else {
+                gemv_half_router_kernel<true, false><<<N, 128, 0, stream>>>(
+                    static_cast<const uint16_t *>(W.ptr), d_x, d_y, K, N);
+            }
+        } else {
+            if (T == 2) {
+                gemv_half_router_kernel<false, true><<<N, 128, 0, stream>>>(
+                    static_cast<const uint16_t *>(W.ptr), d_x, d_y, K, N);
+            } else {
+                gemv_half_router_kernel<false, false><<<N, 128, 0, stream>>>(
+                    static_cast<const uint16_t *>(W.ptr), d_x, d_y, K, N);
+            }
         }
         return;
     }
